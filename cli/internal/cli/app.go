@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/o-clan/asiri/cli/internal/keystore"
 	"github.com/o-clan/asiri/cli/internal/store"
@@ -36,18 +40,31 @@ func (a App) Run(args []string) int {
 		return 0
 	}
 	cmd := args[0]
+	startedAt := time.Now().UTC()
+	operationKey := lifecycleOperationKey(cmd, args)
 	var st *store.FileStore
 	var err error
 	if commandUsesLifecycleStateLock(cmd) {
 		var release func() error
+		coalesced := false
 		err = a.withProgress("Opening local vault", func() error {
 			var loadErr error
-			st, release, loadErr = store.LoadDefaultLocked()
+			if operationKey != "" {
+				st, release, coalesced, loadErr = store.LoadDefaultLockedCoalesced(operationKey, startedAt)
+			} else {
+				st, release, loadErr = store.LoadDefaultLocked()
+			}
 			return loadErr
 		})
 		if err == nil {
 			defer release()
+			if coalesced {
+				fmt.Fprintf(a.Out, "Concurrent %s already completed.\n", cmd)
+				return 0
+			}
 		}
+	} else if commandUsesRuntimeSnapshot(cmd) {
+		st, err = store.LoadDefaultRuntime()
 	} else {
 		st, err = store.LoadDefault()
 	}
@@ -55,6 +72,14 @@ func (a App) Run(args []string) int {
 		return a.fail(err)
 	}
 	args = args[1:]
+	code := a.runCommand(st, cmd, args)
+	if code == 0 && operationKey != "" {
+		_ = st.MarkLifecycleOperationCompleted(operationKey, time.Now().UTC())
+	}
+	return code
+}
+
+func (a App) runCommand(st *store.FileStore, cmd string, args []string) int {
 	switch cmd {
 	case "init":
 		return a.initLocal(st, args)
@@ -116,6 +141,25 @@ func (a App) Run(args []string) int {
 		return a.cache(st, args)
 	default:
 		return a.fail(fmt.Errorf("unknown command %q", cmd))
+	}
+}
+
+func lifecycleOperationKey(command string, args []string) string {
+	switch command {
+	case "push", "pull", "sync", "rewrap":
+		digest := sha256.Sum256([]byte(strings.Join(args, "\x00")))
+		return hex.EncodeToString(digest[:])
+	default:
+		return ""
+	}
+}
+
+func commandUsesRuntimeSnapshot(command string) bool {
+	switch command {
+	case "get", "run", "env", "mount", "broker":
+		return true
+	default:
+		return false
 	}
 }
 

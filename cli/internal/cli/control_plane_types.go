@@ -255,13 +255,14 @@ type remoteDeviceResponse struct {
 }
 
 type syncBundleResponse struct {
-	OrgID            string                      `json:"orgId"`
-	DeviceID         string                      `json:"deviceId"`
-	IssuedAt         string                      `json:"issuedAt"`
-	EncryptedSecrets []store.RemoteSecretVersion `json:"encryptedSecrets"`
-	Tombstones       []asiri.SecretTombstone     `json:"tombstones"`
-	Policies         []syncPolicyResponse        `json:"policies"`
-	Scopes           []syncScopeResponse         `json:"scopes"`
+	OrgID              string                      `json:"orgId"`
+	DeviceID           string                      `json:"deviceId"`
+	IssuedAt           string                      `json:"issuedAt"`
+	EncryptedSecrets   []store.RemoteSecretVersion `json:"encryptedSecrets"`
+	Tombstones         []asiri.SecretTombstone     `json:"tombstones"`
+	Policies           []syncPolicyResponse        `json:"policies"`
+	Scopes             []syncScopeResponse         `json:"scopes"`
+	AuditRetentionDays int                         `json:"auditRetentionDays"`
 }
 
 type syncScopeResponse = asiri.ScopeAuditMode

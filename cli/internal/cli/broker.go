@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/o-clan/asiri/cli/internal/asiri"
 	"github.com/o-clan/asiri/cli/internal/broker"
 	"github.com/o-clan/asiri/cli/internal/store"
 )
@@ -39,7 +40,7 @@ func (a App) broker(st *store.FileStore, args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	var mu sync.Mutex
 	runtimeStore := brokerRuntimeStore{path: st.Path, current: st}
-	requestAuditSync, waitAuditSync := a.startRuntimeAuditSyncWorker(ctx, st.Path, &mu)
+	requestAuditSync, waitAuditSync := a.startRuntimeAuditSyncWorker(ctx)
 	defer func() {
 		stop()
 		waitAuditSync()
@@ -55,16 +56,12 @@ func (a App) broker(st *store.FileStore, args []string) int {
 		MaxRuntime:  options.MaxRuntime,
 		Once:        options.Once,
 		OnReady: func(summary broker.Summary) {
-			mu.Lock()
-			_ = runtimeStore.audit(runtime.Actor, "broker_started", "allowed", "", "", "local broker started", target.Slug, runtime.Label, runtime.LabelType, "", map[string]string{"mode": summary.Mode})
-			requestAuditSync()
-			mu.Unlock()
 			fmt.Fprintf(a.Out, "asiri broker ready\nmode\t%s\naddress\t%s\nclient\t%s\nworkspace\t%s\nlabel\t%s\nexpires\t%s\n", summary.Mode, summary.Address, summary.ClientFile, summary.Workspace, summary.Label, summary.ExpiresAt.Format(time.RFC3339))
 		},
 		OnEvent: func(event broker.Event) {
 			mu.Lock()
 			_ = runtimeStore.audit(runtime.Actor, event.Action, event.Result, "", "", event.Reason, target.Slug, runtime.Label, runtime.LabelType, event.RequestID, nil)
-			requestAuditSync()
+			requestAuditSync(runtimeStore.currentStore())
 			mu.Unlock()
 		},
 	}
@@ -73,16 +70,6 @@ func (a App) broker(st *store.FileStore, args []string) int {
 		defer mu.Unlock()
 		return a.handleBrokerValueRequest(requestCtx, &runtimeStore, target, runtime, request, requestAuditSync)
 	})
-	mu.Lock()
-	result := "allowed"
-	reason := "local broker stopped"
-	if runErr != nil {
-		result = "failed"
-		reason = runErr.Error()
-	}
-	_ = runtimeStore.audit(runtime.Actor, "broker_stopped", result, "", "", reason, target.Slug, runtime.Label, runtime.LabelType, "", nil)
-	a.syncRuntimeAuditBestEffort(runtimeStore.currentStore())
-	mu.Unlock()
 	if runErr != nil {
 		return a.fail(runErr)
 	}
@@ -99,7 +86,7 @@ func (runtime *brokerRuntimeStore) currentStore() *store.FileStore {
 }
 
 func (runtime *brokerRuntimeStore) load() (*store.FileStore, error) {
-	latest, err := store.Load(runtime.path)
+	latest, err := store.LoadRuntime(runtime.path)
 	if err != nil {
 		return nil, err
 	}
@@ -120,8 +107,14 @@ func (runtime *brokerRuntimeStore) audit(actor, action, result, scope, nameHash,
 	return nil
 }
 
-func (a App) startRuntimeAuditSyncWorker(ctx context.Context, path string, mu *sync.Mutex) (func(), func()) {
-	requested := make(chan struct{}, 1)
+func (a App) startRuntimeAuditSyncWorker(ctx context.Context) (func(*store.FileStore), func()) {
+	return startRuntimeAuditSyncWorkerWith(ctx, a.syncRuntimeAuditBestEffort)
+}
+
+const brokerAuditBurstWindow = 10 * time.Millisecond
+
+func startRuntimeAuditSyncWorkerWith(ctx context.Context, syncAudit func(*store.FileStore)) (func(*store.FileStore), func()) {
+	requested := make(chan *store.FileStore, 256)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -129,14 +122,50 @@ func (a App) startRuntimeAuditSyncWorker(ctx context.Context, path string, mu *s
 			select {
 			case <-ctx.Done():
 				return
-			case <-requested:
-				a.syncRuntimeAuditBestEffortFromPath(path, mu)
+			case first := <-requested:
+				snapshots := []*store.FileStore{first}
+				timer := time.NewTimer(brokerAuditBurstWindow)
+			collect:
+				for len(snapshots) < runtimeAuditBestEffortMaxEvents {
+					select {
+					case snapshot := <-requested:
+						snapshots = append(snapshots, snapshot)
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timer.Reset(brokerAuditBurstWindow)
+					case <-timer.C:
+						break collect
+					case <-ctx.Done():
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						return
+					}
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				syncAudit(mergeRuntimeAuditSyncSnapshots(snapshots))
 			}
 		}
 	}()
-	requestSync := func() {
+	requestSync := func(st *store.FileStore) {
+		snapshot := st.RuntimeAuditSyncSnapshot()
+		if snapshot == nil {
+			return
+		}
 		select {
-		case requested <- struct{}{}:
+		case requested <- snapshot:
 		default:
 		}
 	}
@@ -146,46 +175,21 @@ func (a App) startRuntimeAuditSyncWorker(ctx context.Context, path string, mu *s
 	return requestSync, wait
 }
 
-func (a App) syncRuntimeAuditBestEffortFromPath(path string, mu *sync.Mutex) {
-	mu.Lock()
-	st, err := store.Load(path)
-	if err != nil || st.State.ControlPlane == nil {
-		mu.Unlock()
-		return
-	}
-	_, events := pendingRuntimeAuditEvents(st)
-	if len(events) == 0 {
-		mu.Unlock()
-		return
-	}
-	accessToken, ok := runtimeAuditAccessToken(st)
-	if !ok {
-		mu.Unlock()
-		return
-	}
-	endpoint := strings.TrimRight(st.State.ControlPlane.Origin, "/") + "/v1/audit/batch"
-	batches := runtimeAuditBatchesByWorkspace(events)
-	mu.Unlock()
-	acks := []store.RemoteAuditAck{}
-	for _, batch := range batches {
-		var response runtimeAuditBatchResponse
-		if err := postJSONBearerTimeout(st, endpoint, accessToken, runtimeAuditBatchRequest{OrgID: batch[0].OrgID, Events: batch}, &response, runtimeAuditSyncTimeout); err != nil {
-			continue
+func mergeRuntimeAuditSyncSnapshots(snapshots []*store.FileStore) *store.FileStore {
+	carrier := snapshots[len(snapshots)-1]
+	events := make([]asiri.AuditEvent, 0, len(snapshots))
+	seen := map[string]struct{}{}
+	for snapshotIndex := len(snapshots) - 1; snapshotIndex >= 0; snapshotIndex-- {
+		for _, event := range snapshots[snapshotIndex].State.Audit {
+			if _, exists := seen[event.ID]; exists {
+				continue
+			}
+			seen[event.ID] = struct{}{}
+			events = append(events, event)
 		}
-		acks = append(acks, runtimeAuditRemoteAcks(batch, response.Acks)...)
 	}
-	if len(acks) == 0 {
-		return
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	latest, err := store.Load(path)
-	if err != nil {
-		return
-	}
-	// A 2xx without matching acks stays pending; the ack is the durable sync boundary.
-	latest.MarkAuditEventsRemoteAcked(acks)
-	_ = latest.Save()
+	carrier.SetRuntimeAuditSyncEvents(events)
+	return carrier
 }
 
 type brokerStartOptions struct {
@@ -285,7 +289,7 @@ func parseBrokerDurationFlag(args []string, index *int, flag string) (time.Durat
 	return value, nil
 }
 
-func (a App) handleBrokerValueRequest(requestCtx context.Context, runtimeStore *brokerRuntimeStore, target workspacePathTarget, runtime runtimeAccessContext, request broker.ValueRequest, requestAuditSync func()) (broker.ValueResponse, error) {
+func (a App) handleBrokerValueRequest(requestCtx context.Context, runtimeStore *brokerRuntimeStore, target workspacePathTarget, runtime runtimeAccessContext, request broker.ValueRequest, requestAuditSync func(*store.FileStore)) (broker.ValueResponse, error) {
 	if err := requestCtx.Err(); err != nil {
 		return broker.ValueResponse{}, &broker.Error{Status: http.StatusUnauthorized, Code: "token_expired", Message: "broker token expired"}
 	}
@@ -296,24 +300,24 @@ func (a App) handleBrokerValueRequest(requestCtx context.Context, runtimeStore *
 	requestID := strings.TrimSpace(request.RequestID)
 	if requestID == "" || len(requestID) > 128 {
 		_ = runtimeStore.audit(runtime.Actor, "broker_request", "denied", "", "", "invalid broker request id", target.Slug, runtime.Label, runtime.LabelType, "", nil)
-		requestAuditSync()
+		requestAuditSync(runtimeStore.currentStore())
 		return broker.ValueResponse{}, &broker.Error{Status: http.StatusBadRequest, Code: "invalid_request_id", Message: "broker request requires a short requestId"}
 	}
 	if strings.TrimSpace(request.Workspace) != target.Slug {
 		_ = runtimeStore.audit(runtime.Actor, "broker_request", "denied", "", "", "broker workspace mismatch", target.Slug, runtime.Label, runtime.LabelType, requestID, nil)
-		requestAuditSync()
+		requestAuditSync(runtimeStore.currentStore())
 		return broker.ValueResponse{}, &broker.Error{Status: http.StatusForbidden, Code: "workspace_mismatch", Message: "broker workspace mismatch"}
 	}
 	shortPath := strings.TrimSpace(request.Path)
 	if shortPath == "" {
 		_ = runtimeStore.audit(runtime.Actor, "broker_request", "denied", "", "", "missing broker secret path", target.Slug, runtime.Label, runtime.LabelType, requestID, nil)
-		requestAuditSync()
+		requestAuditSync(runtimeStore.currentStore())
 		return broker.ValueResponse{}, &broker.Error{Status: http.StatusBadRequest, Code: "missing_path", Message: "broker request requires a secret path"}
 	}
 	fullPath, err := workspacePrefixedPath(target, shortPath, "broker")
 	if err != nil {
 		_ = runtimeStore.audit(runtime.Actor, "broker_request", "denied", "", "", "invalid broker secret path", target.Slug, runtime.Label, runtime.LabelType, requestID, nil)
-		requestAuditSync()
+		requestAuditSync(runtimeStore.currentStore())
 		return broker.ValueResponse{}, &broker.Error{Status: http.StatusBadRequest, Code: "invalid_path", Message: err.Error()}
 	}
 	allowed, reason := st.CheckPolicy(runtime.Actor, fullPath, "broker")
@@ -324,7 +328,7 @@ func (a App) handleBrokerValueRequest(requestCtx context.Context, runtimeStore *
 	}
 	if !allowed {
 		_ = runtimeStore.audit(runtime.Actor, "secret_brokered", "denied", scope, hash, reason, target.Slug, runtime.Label, runtime.LabelType, requestID, map[string]string{"mode": "broker"})
-		requestAuditSync()
+		requestAuditSync(runtimeStore.currentStore())
 		return broker.ValueResponse{}, &broker.Error{Status: http.StatusForbidden, Code: "policy_denied", Message: reason}
 	}
 	secretMetadata, err := st.SecretMetadata(fullPath)
@@ -334,12 +338,12 @@ func (a App) handleBrokerValueRequest(requestCtx context.Context, runtimeStore *
 			message = hint
 		}
 		_ = runtimeStore.audit(runtime.Actor, "secret_brokered", "failed", scope, hash, "secret not locally usable", target.Slug, runtime.Label, runtime.LabelType, requestID, map[string]string{"mode": "broker"})
-		requestAuditSync()
+		requestAuditSync(runtimeStore.currentStore())
 		return broker.ValueResponse{}, &broker.Error{Status: http.StatusNotFound, Code: "secret_not_local", Message: message}
 	}
 	if err := st.CheckSecretReadable(fullPath); err != nil {
 		_ = runtimeStore.audit(runtime.Actor, "secret_brokered", "failed", scope, hash, "secret not locally usable", target.Slug, runtime.Label, runtime.LabelType, requestID, map[string]string{"mode": "broker"})
-		requestAuditSync()
+		requestAuditSync(runtimeStore.currentStore())
 		return broker.ValueResponse{}, &broker.Error{Status: http.StatusNotFound, Code: "secret_not_local", Message: err.Error()}
 	}
 	if err := a.gateSecretRelease(st, runtime.Actor, "secret_brokered", secretMetadata.Scope, secretMetadata.NameHash, "broker value request", brokerRuntimeAuditMetadata(st, target.Slug, runtime.Label, runtime.LabelType, requestID, map[string]string{"mode": "broker"})); err != nil {
@@ -354,13 +358,13 @@ func (a App) handleBrokerValueRequest(requestCtx context.Context, runtimeStore *
 			message = hint
 		}
 		_ = runtimeStore.audit(runtime.Actor, "secret_brokered", "failed", scope, hash, "secret not locally usable", target.Slug, runtime.Label, runtime.LabelType, requestID, map[string]string{"mode": "broker"})
-		requestAuditSync()
+		requestAuditSync(runtimeStore.currentStore())
 		return broker.ValueResponse{}, &broker.Error{Status: http.StatusNotFound, Code: "secret_not_local", Message: message}
 	}
 	if err := requestCtx.Err(); err != nil {
 		return broker.ValueResponse{}, &broker.Error{Status: http.StatusUnauthorized, Code: "token_expired", Message: "broker token expired"}
 	}
-	requestAuditSync()
+	requestAuditSync(runtimeStore.currentStore())
 	return broker.ValueResponse{RequestID: requestID, Value: value}, nil
 }
 

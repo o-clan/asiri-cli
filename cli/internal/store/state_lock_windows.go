@@ -16,6 +16,14 @@ type stateFileLock struct {
 }
 
 func acquireStateFileLock(statePath string) (*stateFileLock, error) {
+	return acquireStateFileLockMode(statePath, windows.LOCKFILE_EXCLUSIVE_LOCK)
+}
+
+func acquireStateFileReadLock(statePath string) (*stateFileLock, error) {
+	return acquireStateFileLockMode(statePath, 0)
+}
+
+func acquireStateFileLockMode(statePath string, flags uint32) (*stateFileLock, error) {
 	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
 		return nil, fmt.Errorf("create local state directory: %w", err)
 	}
@@ -24,7 +32,7 @@ func acquireStateFileLock(statePath string) (*stateFileLock, error) {
 		return nil, fmt.Errorf("open local state lock: %w", err)
 	}
 	lock := &stateFileLock{file: file}
-	if err := windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &lock.overlapped); err != nil {
+	if err := windows.LockFileEx(windows.Handle(file.Fd()), flags, 0, 1, 0, &lock.overlapped); err != nil {
 		_ = file.Close()
 		return nil, fmt.Errorf("lock local state: %w", err)
 	}

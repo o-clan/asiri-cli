@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -535,94 +536,48 @@ func TestAuditLedgerEncryptsLocalEventsAndDetectsTampering(t *testing.T) {
 	if bytes.Contains(raw, []byte("offline local vault initialized")) {
 		t.Fatalf("audit reason should not be stored as plaintext: %s", string(raw))
 	}
+	ledgerRaw, err := os.ReadFile(auditLedgerSegmentPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(ledgerRaw, []byte("offline local vault initialized")) {
+		t.Fatal("segmented audit ledger contains plaintext event content")
+	}
 	var state asiri.State
 	if err := json.Unmarshal(raw, &state); err != nil {
 		t.Fatal(err)
 	}
-	if len(state.AuditLedger) == 0 || state.AuditLedgerHead == nil {
-		t.Fatal("expected encrypted audit ledger and signed head")
+	if len(state.AuditLedger) != 0 || state.AuditLedgerHead != nil {
+		t.Fatal("audit ledger should not be embedded in the main state")
 	}
-	if state.AuditLedgerHead.SignatureAlg != "hmac-sha256" || state.AuditLedgerHead.SignerDeviceID != "" {
-		t.Fatalf("audit ledger head should be anchored to the audit key, got %#v", state.AuditLedgerHead)
-	}
-	for _, record := range state.AuditLedger {
-		if record.SignatureAlg != "hmac-sha256" || record.SignerDeviceID != "" {
-			t.Fatalf("audit ledger record should be anchored to the audit key, got %#v", record)
-		}
-	}
-	var missingHead map[string]any
-	if err := json.Unmarshal(raw, &missingHead); err != nil {
+	var manifest auditLedgerSegmentFile
+	if err := json.Unmarshal(ledgerRaw, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	delete(missingHead, "auditLedgerHead")
-	missingHeadBytes, err := json.MarshalIndent(missingHead, "", "  ")
-	if err != nil {
-		t.Fatal(err)
+	if manifest.Head.SignatureAlg != "hmac-sha256" || len(manifest.Segments) == 0 || manifest.Segments[0].SignatureAlg != "hmac-sha256" {
+		t.Fatalf("segmented audit ledger should be anchored to the audit key: %#v", manifest)
 	}
-	if err := os.WriteFile(path, missingHeadBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(path); err == nil {
-		t.Fatal("expected missing audit ledger head to fail load")
-	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var plaintextFallback map[string]any
-	if err := json.Unmarshal(raw, &plaintextFallback); err != nil {
-		t.Fatal(err)
-	}
-	delete(plaintextFallback, "auditLedger")
-	delete(plaintextFallback, "auditLedgerHead")
-	plaintextFallback["audit"] = []map[string]any{{
-		"id":        "aud_fake",
-		"actor":     "attacker",
-		"action":    "secret_read",
-		"result":    "allowed",
-		"reason":    "fake plaintext audit downgrade",
-		"createdAt": time.Now().UTC().Format(time.RFC3339),
-	}}
-	plaintextFallbackBytes, err := json.MarshalIndent(plaintextFallback, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, plaintextFallbackBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(path); err == nil {
-		t.Fatal("expected plaintext audit downgrade to fail load")
-	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	missingLedger := state
-	missingLedger.AuditLedger = nil
-	missingLedger.AuditLedgerHead = nil
-	missingLedgerBytes, err := json.MarshalIndent(missingLedger, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, missingLedgerBytes, 0o600); err != nil {
+	if err := os.Remove(auditLedgerSegmentPath(path)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("expected missing audit ledger to fail load")
 	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	if err := os.WriteFile(auditLedgerSegmentPath(path), ledgerRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	state.AuditLedger[0].Ciphertext = "tampered"
-	tampered, err := json.MarshalIndent(state, "", "  ")
+	manifest.Segments[0].Ciphertext = "tampered"
+	tampered, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, tampered, 0o600); err != nil {
+	if err := os.WriteFile(auditLedgerSegmentPath(path), tampered, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("expected tampered audit ledger to fail load")
 	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	if err := os.WriteFile(auditLedgerSegmentPath(path), ledgerRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := keystore.Delete(auditLedgerDataKeyAccount(state.VaultID)); err != nil {
@@ -635,6 +590,297 @@ func TestAuditLedgerEncryptsLocalEventsAndDetectsTampering(t *testing.T) {
 	if err := keyless.Save(); !errors.Is(err, ErrAuditLedgerKeyUnavailable) {
 		t.Fatalf("expected save without audit ledger key to fail, got %v", err)
 	}
+}
+
+func TestAuditAckAndAppendDoNotReencryptExistingLedger(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.UseDefaultFileKeyStore()
+	t.Cleanup(keystore.ClearConfiguredFileKeyStoreDir)
+	if err := st.InitializeLocal(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(auditLedgerSegmentPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := st.State.Audit[0]
+	st.MarkAuditEventsRemoteAcked([]RemoteAuditAck{{LocalAuditID: event.ID, EventDigest: event.Digest, RemoteEventID: "aud_remote", SyncedAt: time.Now().UTC()}})
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	afterAck, err := os.ReadFile(auditLedgerSegmentPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterAck, before) {
+		t.Fatal("acknowledging an event re-encrypted the immutable audit ledger")
+	}
+
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acked, ok := reloaded.AuditEventByID(event.ID)
+	if !ok || acked.RemoteSyncedAt == nil || acked.RemoteEventID != "aud_remote" {
+		t.Fatalf("remote ack did not survive reload: %#v", acked)
+	}
+	reloaded.Audit("usr_test", "secret_read", "allowed", "qa/app", "hash", "incremental append", nil)
+	if err := reloaded.Save(); err != nil {
+		t.Fatal(err)
+	}
+	afterAppend, err := os.ReadFile(auditLedgerSegmentPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeManifest, afterManifest auditLedgerSegmentFile
+	if err := json.Unmarshal(before, &beforeManifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(afterAppend, &afterManifest); err != nil {
+		t.Fatal(err)
+	}
+	if afterManifest.Head.Count != beforeManifest.Head.Count+1 {
+		t.Fatalf("ledger count=%d, want %d", afterManifest.Head.Count, beforeManifest.Head.Count+1)
+	}
+	if got, want := mustJSON(t, afterManifest.Segments[:len(beforeManifest.Segments)]), mustJSON(t, beforeManifest.Segments); !bytes.Equal(got, want) {
+		t.Fatal("appending an event re-encrypted existing audit records")
+	}
+}
+
+func TestLinkedVaultPrunesAuditAtSyncedRetentionBoundary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.UseDefaultFileKeyStore()
+	t.Cleanup(keystore.ClearConfiguredFileKeyStoreDir)
+	if err := st.InitializeLocal(); err != nil {
+		t.Fatal(err)
+	}
+	st.State.ControlPlane = &asiri.ControlPlaneLink{Origin: "https://asiri.test", UserID: "usr_test", DeviceID: "dev_remote", AuditRetentionDays: 7}
+	st.Audit("usr_test", "old_event", "allowed", "", "", "expired fixture", nil)
+	oldID := st.LatestAuditEventID()
+	st.State.Audit[0].CreatedAt = time.Now().UTC().Add(-8 * 24 * time.Hour)
+	st.State.AuditRemoteAcks[oldID] = asiri.AuditRemoteAck{SyncedAt: time.Now().UTC().Add(-8 * 24 * time.Hour)}
+	st.Audit("usr_test", "recent_event", "allowed", "", "", "retained fixture", nil)
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloaded.AuditEventByID(oldID); ok {
+		t.Fatal("expired audit event survived local retention")
+	}
+	if _, ok := reloaded.State.AuditRemoteAcks[oldID]; ok {
+		t.Fatal("expired audit acknowledgement survived local retention")
+	}
+	foundRecent := false
+	for _, event := range reloaded.State.Audit {
+		foundRecent = foundRecent || event.Action == "recent_event"
+	}
+	if !foundRecent {
+		t.Fatal("recent audit event was pruned")
+	}
+}
+
+func TestRuntimeSnapshotJournalsAuditWithoutRewritingMainState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.UseDefaultFileKeyStore()
+	t.Cleanup(keystore.ClearConfiguredFileKeyStoreDir)
+	if err := st.InitializeLocal(); err != nil {
+		t.Fatal(err)
+	}
+	device := testDevice(t, "runtime-journal")
+	st.State.Devices = append(st.State.Devices, device)
+	st.State.LocalDeviceID = device.ID
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddSecret("qa/app/API_KEY", "runtime-value"); err != nil {
+		t.Fatal(err)
+	}
+
+	mainBefore, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := os.ReadFile(runtimeSnapshotPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compact map[string]json.RawMessage
+	if err := json.Unmarshal(snapshot, &compact); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"audit", "auditLedger", "auditRemoteAcks"} {
+		if _, exists := compact[field]; exists {
+			t.Fatalf("runtime snapshot contains %s", field)
+		}
+	}
+
+	runtimeStore, err := LoadRuntime(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runtimeStore.State.Audit) != 0 {
+		t.Fatalf("runtime load decrypted %d ledger events", len(runtimeStore.State.Audit))
+	}
+	value, _, err := runtimeStore.GetSecret("qa/app/API_KEY")
+	if err != nil || value != "runtime-value" {
+		t.Fatalf("runtime snapshot secret read failed: value length=%d err=%v", len(value), err)
+	}
+	runtimeStore.Audit("agent", "secret_read", "allowed", "qa/app", "hash", "runtime journal sentinel", nil)
+	event, ok := runtimeStore.AuditEventByID(runtimeStore.LatestAuditEventID())
+	if !ok {
+		t.Fatal("runtime audit event is missing")
+	}
+	syncedAt := time.Now().UTC()
+	runtimeStore.MarkAuditEventsRemoteAcked([]RemoteAuditAck{{LocalAuditID: event.ID, EventDigest: AuditEventDigest(event), RemoteEventID: "aud_runtime_remote", SyncedAt: syncedAt}})
+	if err := runtimeStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+	mainAfter, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(mainBefore, mainAfter) {
+		t.Fatal("runtime audit append rewrote the main state")
+	}
+	journal, err := os.ReadFile(runtimeAuditJournalPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(journal, []byte("runtime journal sentinel")) {
+		t.Fatal("runtime audit journal persisted plaintext event content")
+	}
+
+	full, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, ok := full.AuditEventByID(event.ID)
+	if !ok || persisted.RemoteSyncedAt == nil || persisted.RemoteEventID != "aud_runtime_remote" {
+		t.Fatalf("runtime journal event and ack did not survive full load: %#v", persisted)
+	}
+	if err := full.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(runtimeAuditJournalPath(path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("full save did not compact the runtime journal: %v", err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, ok = reloaded.AuditEventByID(event.ID)
+	if !ok || persisted.RemoteSyncedAt == nil || persisted.RemoteEventID != "aud_runtime_remote" {
+		t.Fatalf("compacted runtime event and ack did not survive reload: %#v", persisted)
+	}
+}
+
+func TestRuntimeAuditJournalRejectsTampering(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.UseDefaultFileKeyStore()
+	t.Cleanup(keystore.ClearConfiguredFileKeyStoreDir)
+	if err := st.InitializeLocal(); err != nil {
+		t.Fatal(err)
+	}
+	runtimeStore, err := LoadRuntime(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeStore.Audit("agent", "secret_read", "allowed", "qa/app", "hash", "tamper sentinel", nil)
+	if err := runtimeStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+	journalPath := runtimeAuditJournalPath(path)
+	journal, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal[len(journal)/2] ^= 1
+	if err := os.WriteFile(journalPath, journal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("tampered runtime audit journal was accepted")
+	}
+}
+
+func TestLifecycleOperationCompletionIsAuthenticatedAndOverlapScoped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.UseDefaultFileKeyStore()
+	t.Cleanup(keystore.ClearConfiguredFileKeyStoreDir)
+	if err := st.InitializeLocal(); err != nil {
+		t.Fatal(err)
+	}
+	operationKey := strings.Repeat("a", sha256.Size*2)
+	startedAt := time.Now().UTC()
+	completedAt := startedAt.Add(time.Second)
+	if err := st.MarkLifecycleOperationCompleted(operationKey, completedAt); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := lifecycleOperationCompletedAfter(path, operationKey, startedAt)
+	if err != nil || !completed {
+		t.Fatalf("overlapping lifecycle operation was not recognized: completed=%t err=%v", completed, err)
+	}
+	completed, err = lifecycleOperationCompletedAfter(path, operationKey, completedAt.Add(time.Nanosecond))
+	if err != nil || completed {
+		t.Fatalf("later lifecycle invocation should not be coalesced: completed=%t err=%v", completed, err)
+	}
+
+	markerPath, err := lifecycleOperationCompletionPath(path, operationKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var marker lifecycleOperationCompletion
+	if err := json.Unmarshal(encoded, &marker); err != nil {
+		t.Fatal(err)
+	}
+	marker.CompletedAt = completedAt.Add(24 * time.Hour)
+	tampered, err := json.Marshal(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(markerPath, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	completed, err = lifecycleOperationCompletedAfter(path, operationKey, startedAt)
+	if err != nil || completed {
+		t.Fatalf("tampered lifecycle completion was accepted: completed=%t err=%v", completed, err)
+	}
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
 }
 
 func TestAuditLedgerKeyRolledBackWhenLegacyStateSaveFails(t *testing.T) {

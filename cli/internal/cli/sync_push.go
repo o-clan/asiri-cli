@@ -226,7 +226,9 @@ func (a App) pushWithMode(st *store.FileStore, args []string, reconcile bool) in
 	} else if st.RecoveryForWorkspace(target.ID) != nil {
 		delete(st.State.Recoveries, target.ID)
 	}
-	st.Audit(st.State.UserID, "control_plane_push", "allowed", "", "", "pushed encrypted local secret versions", map[string]string{"count": fmt.Sprintf("%d", len(reconciled.Upload)), "workspace": target.Slug, "skipped": fmt.Sprintf("%d", reconciled.SkippedExisting+reconciled.SkippedOlder), "rewrappedKeys": fmt.Sprintf("%d", rewrappedKeys)})
+	if len(reconciled.Upload) > 0 || rewrappedKeys > 0 {
+		st.Audit(st.State.UserID, "control_plane_push", "allowed", "", "", "committed encrypted workspace changes", map[string]string{"count": fmt.Sprintf("%d", len(reconciled.Upload)), "workspace": target.Slug, "rewrappedKeys": fmt.Sprintf("%d", rewrappedKeys)})
+	}
 	if err := st.Save(); err != nil {
 		return a.fail(err)
 	}

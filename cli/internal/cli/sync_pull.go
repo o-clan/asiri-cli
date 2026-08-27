@@ -121,7 +121,14 @@ func (a App) pullOneWorkspaceWithBundle(st *store.FileStore, accessToken string,
 	}
 	importServiceAccountSyncPolicies(st, bundle.Policies)
 	st.SetEnvelopeAuditModes(bundle.Scopes)
-	st.Audit(st.State.UserID, "control_plane_sync", "allowed", "", "", "fetched encrypted pull bundle", map[string]string{"secrets": fmt.Sprintf("%d", len(bundle.EncryptedSecrets)), "tombstones": fmt.Sprintf("%d", len(bundle.Tombstones)), "retired": fmt.Sprintf("%d", tombstoned), "workspace": workspace.Slug})
+	if bundle.AuditRetentionDays > 0 {
+		if err := st.SetAuditRetentionDays(bundle.AuditRetentionDays); err != nil {
+			return 0, 0, "", bundle, err
+		}
+	}
+	if imported > 0 || tombstoned > 0 {
+		st.Audit(st.State.UserID, "control_plane_sync", "allowed", "", "", "reconciled encrypted workspace changes", map[string]string{"imported": fmt.Sprintf("%d", imported), "tombstones": fmt.Sprintf("%d", len(bundle.Tombstones)), "retired": fmt.Sprintf("%d", tombstoned), "workspace": workspace.Slug})
+	}
 	if err := st.Save(); err != nil {
 		return 0, 0, "", bundle, err
 	}

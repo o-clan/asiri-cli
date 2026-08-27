@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdsa"
@@ -46,6 +48,15 @@ type FileStore struct {
 	loadedStateExists      bool
 	loadedStateKnown       bool
 	stateLockHeld          bool
+	keyRefAccounts         map[string]struct{}
+	auditLedgerDigests     []string
+	encryptionPublicKeys   map[string]*ecdsa.PublicKey
+	runtimeSnapshot        bool
+	runtimeJournaledIDs    map[string]struct{}
+	runtimeJournaledAcks   map[string]string
+	runtimeControlDigest   [sha256.Size]byte
+	auditLedgerSegments    []auditLedgerSegment
+	auditLedgerExternal    bool
 }
 
 var ErrAuditLedgerKeyUnavailable = errors.New("local audit ledger key unavailable")
@@ -54,6 +65,52 @@ var ErrConcurrentStateChange = errors.New("local Asiri state changed in another 
 type persistedAuditFields struct {
 	Audit       []asiri.AuditEvent        `json:"audit"`
 	AuditLedger []asiri.AuditLedgerRecord `json:"auditLedger"`
+}
+
+type runtimeAuditJournalEntry struct {
+	Kind        string                `json:"kind"`
+	EventID     string                `json:"eventId"`
+	EventDigest string                `json:"eventDigest"`
+	Algorithm   string                `json:"algorithm,omitempty"`
+	Nonce       string                `json:"nonce,omitempty"`
+	AAD         string                `json:"aad,omitempty"`
+	Ciphertext  string                `json:"ciphertext,omitempty"`
+	RemoteAck   *asiri.AuditRemoteAck `json:"remoteAck,omitempty"`
+	MAC         string                `json:"mac"`
+}
+
+const (
+	auditLedgerSegmentVersion   = 2
+	auditLedgerSegmentMaxEvents = 256
+	auditLedgerSegmentMaxBytes  = 16 * 1024 * 1024
+)
+
+type auditLedgerSegment struct {
+	SequenceStart int       `json:"sequenceStart"`
+	EventCount    int       `json:"eventCount"`
+	PreviousHash  string    `json:"previousHash"`
+	Hash          string    `json:"hash"`
+	Algorithm     string    `json:"algorithm"`
+	Nonce         string    `json:"nonce"`
+	AAD           string    `json:"aad"`
+	Ciphertext    string    `json:"ciphertext"`
+	Signature     string    `json:"signature"`
+	SignatureAlg  string    `json:"signatureAlg"`
+	CreatedAt     time.Time `json:"createdAt"`
+}
+
+type auditLedgerSegmentFile struct {
+	Version  int                   `json:"version"`
+	VaultID  string                `json:"vaultId"`
+	Segments []auditLedgerSegment  `json:"segments"`
+	Head     asiri.AuditLedgerHead `json:"head"`
+}
+
+type lifecycleOperationCompletion struct {
+	VaultID     string    `json:"vaultId"`
+	KeyStore    string    `json:"keyStore"`
+	CompletedAt time.Time `json:"completedAt"`
+	MAC         string    `json:"mac"`
 }
 
 type previousStateFields struct {
@@ -310,11 +367,49 @@ func LoadDefault() (*FileStore, error) {
 	return Load(path)
 }
 
+func LoadDefaultRuntime() (*FileStore, error) {
+	path, err := DefaultPath()
+	if err != nil {
+		return nil, err
+	}
+	return LoadRuntime(path)
+}
+
 func LoadDefaultLocked() (*FileStore, func() error, error) {
 	path, err := DefaultPath()
 	if err != nil {
 		return nil, nil, err
 	}
+	return LoadLocked(path)
+}
+
+func LoadDefaultLockedCoalesced(operationKey string, startedAt time.Time) (*FileStore, func() error, bool, error) {
+	path, err := DefaultPath()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	lock, err := acquireStateFileLock(path)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	release := func() error { return lock.Close() }
+	if completed, _ := lifecycleOperationCompletedAfter(path, operationKey, startedAt); completed {
+		return nil, release, true, nil
+	}
+	store, err := Load(path)
+	if err != nil {
+		_ = release()
+		return nil, nil, false, err
+	}
+	store.stateLockHeld = true
+	release = func() error {
+		store.stateLockHeld = false
+		return lock.Close()
+	}
+	return store, release, false, nil
+}
+
+func LoadLocked(path string) (*FileStore, func() error, error) {
 	lock, err := acquireStateFileLock(path)
 	if err != nil {
 		return nil, nil, err
@@ -333,16 +428,93 @@ func LoadDefaultLocked() (*FileStore, func() error, error) {
 }
 
 func Load(path string) (*FileStore, error) {
-	store := &FileStore{Path: path}
 	bytes, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		store.State = asiri.State{Version: 1, Secrets: map[string]asiri.Secret{}, SecretTombstones: map[string]asiri.SecretTombstone{}, Policies: []asiri.Policy{}, Audit: []asiri.AuditEvent{}, Workspaces: map[string]asiri.LocalWorkspace{}, RemoteBindings: map[string]asiri.RemoteWorkspaceBinding{}}
+		store := &FileStore{Path: path}
+		store.State = asiri.State{Version: 1, Secrets: map[string]asiri.Secret{}, SecretTombstones: map[string]asiri.SecretTombstone{}, Policies: []asiri.Policy{}, Audit: []asiri.AuditEvent{}, AuditRemoteAcks: map[string]asiri.AuditRemoteAck{}, Workspaces: map[string]asiri.LocalWorkspace{}, RemoteBindings: map[string]asiri.RemoteWorkspaceBinding{}}
 		store.loadedStateKnown = true
 		return store, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	return loadStateBytes(path, bytes, true)
+}
+
+func LoadRuntime(path string) (*FileStore, error) {
+	lock, err := acquireStateFileReadLock(path)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+
+	stateInfo, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return Load(path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	snapshotPath := runtimeSnapshotPath(path)
+	snapshotInfo, snapshotErr := os.Stat(snapshotPath)
+	if snapshotErr == nil && !snapshotInfo.ModTime().Before(stateInfo.ModTime()) {
+		bytes, readErr := os.ReadFile(snapshotPath)
+		if readErr == nil {
+			store, loadErr := loadStateBytes(path, bytes, false)
+			if loadErr == nil {
+				store.runtimeSnapshot = true
+				store.runtimeControlDigest = controlPlaneStateDigest(store.State.ControlPlane)
+				return store, nil
+			}
+		}
+	}
+	return Load(path)
+}
+
+// RuntimeAuditSyncSnapshot returns an isolated, lightweight copy suitable for
+// background audit upload. Runtime command state is otherwise replaced on each
+// request, so the uploader must not retain or mutate the live request store.
+func (s *FileStore) RuntimeAuditSyncSnapshot() *FileStore {
+	if s == nil {
+		return nil
+	}
+	clone := *s
+	clone.State = s.State
+	clone.State.Audit = append([]asiri.AuditEvent(nil), s.State.Audit...)
+	clone.State.AuditRemoteAcks = make(map[string]asiri.AuditRemoteAck, len(s.State.AuditRemoteAcks))
+	for id, ack := range s.State.AuditRemoteAcks {
+		clone.State.AuditRemoteAcks[id] = ack
+	}
+	if s.State.ControlPlane != nil {
+		link := *s.State.ControlPlane
+		clone.State.ControlPlane = &link
+	}
+	clone.runtimeJournaledIDs = make(map[string]struct{}, len(s.runtimeJournaledIDs))
+	for id := range s.runtimeJournaledIDs {
+		clone.runtimeJournaledIDs[id] = struct{}{}
+	}
+	clone.runtimeJournaledAcks = make(map[string]string, len(s.runtimeJournaledAcks))
+	for id, ack := range s.runtimeJournaledAcks {
+		clone.runtimeJournaledAcks[id] = ack
+	}
+	return &clone
+}
+
+// SetRuntimeAuditSyncEvents combines already-journaled events into one upload
+// batch without writing duplicate event records when their acknowledgements are
+// appended to the runtime journal.
+func (s *FileStore) SetRuntimeAuditSyncEvents(events []asiri.AuditEvent) {
+	s.State.Audit = append([]asiri.AuditEvent(nil), events...)
+	if s.runtimeJournaledIDs == nil {
+		s.runtimeJournaledIDs = map[string]struct{}{}
+	}
+	for _, event := range events {
+		s.runtimeJournaledIDs[event.ID] = struct{}{}
+	}
+}
+
+func loadStateBytes(path string, bytes []byte, loadAudit bool) (*FileStore, error) {
+	store := &FileStore{Path: path}
 	if err := json.Unmarshal(bytes, &store.State); err != nil {
 		return nil, err
 	}
@@ -366,15 +538,108 @@ func Load(path string) (*FileStore, error) {
 	if store.State.EnvelopeAuditModes == nil {
 		store.State.EnvelopeAuditModes = map[string]asiri.AuditMode{}
 	}
+	if store.State.AuditRemoteAcks == nil {
+		store.State.AuditRemoteAcks = map[string]asiri.AuditRemoteAck{}
+	}
 	store.configureKeyStore()
-	if err := store.loadAuditFromLedger(bytes); err != nil {
-		return nil, err
+	if loadAudit {
+		if err := store.loadAuditFromLedger(bytes); err != nil {
+			return nil, err
+		}
+		if err := store.loadRuntimeAuditJournal(); err != nil {
+			return nil, err
+		}
+	} else {
+		store.State.Audit = []asiri.AuditEvent{}
 	}
 	store.removeLegacyOidcControlPlaneSession()
 	store.loadedStateDigest = sha256.Sum256(bytes)
 	store.loadedStateExists = true
 	store.loadedStateKnown = true
 	return store, nil
+}
+
+func runtimeSnapshotPath(statePath string) string {
+	return statePath + ".runtime"
+}
+
+func runtimeAuditJournalPath(statePath string) string {
+	return statePath + ".audit-journal"
+}
+
+func auditLedgerSegmentPath(statePath string) string {
+	return statePath + ".audit-ledger"
+}
+
+func lifecycleOperationCompletionPath(statePath, operationKey string) (string, error) {
+	if len(operationKey) != sha256.Size*2 {
+		return "", errors.New("invalid lifecycle operation key")
+	}
+	if _, err := hex.DecodeString(operationKey); err != nil {
+		return "", errors.New("invalid lifecycle operation key")
+	}
+	return statePath + ".operation-" + operationKey, nil
+}
+
+func lifecycleOperationCompletedAfter(statePath, operationKey string, startedAt time.Time) (bool, error) {
+	path, err := lifecycleOperationCompletionPath(statePath, operationKey)
+	if err != nil {
+		return false, err
+	}
+	encoded, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var completion lifecycleOperationCompletion
+	if err := json.Unmarshal(encoded, &completion); err != nil || completion.CompletedAt.IsZero() {
+		return false, nil
+	}
+	if completion.VaultID == "" || !validKeyStore(completion.KeyStore) {
+		return false, nil
+	}
+	if completion.KeyStore == KeyStoreFile {
+		keystore.ConfigureFileKeyStoreDir(DefaultFileKeyStoreDir(statePath))
+	}
+	key, err := loadDataKey(auditLedgerDataKeyAccount(completion.VaultID))
+	if err != nil {
+		return false, err
+	}
+	if !hmac.Equal([]byte(completion.MAC), []byte(lifecycleOperationCompletionMAC(key, completion.VaultID, completion.KeyStore, operationKey, completion.CompletedAt))) {
+		return false, nil
+	}
+	return !completion.CompletedAt.Before(startedAt), nil
+}
+
+func (s *FileStore) MarkLifecycleOperationCompleted(operationKey string, completedAt time.Time) error {
+	path, err := lifecycleOperationCompletionPath(s.Path, operationKey)
+	if err != nil {
+		return err
+	}
+	key, _, err := s.auditLedgerKey()
+	if err != nil {
+		return err
+	}
+	completion := lifecycleOperationCompletion{VaultID: s.State.VaultID, KeyStore: s.State.KeyStore, CompletedAt: completedAt.UTC()}
+	completion.MAC = lifecycleOperationCompletionMAC(key, completion.VaultID, completion.KeyStore, operationKey, completion.CompletedAt)
+	encoded, err := json.Marshal(completion)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomically(path, encoded)
+}
+
+func lifecycleOperationCompletionMAC(key []byte, vaultID, keyStore, operationKey string, completedAt time.Time) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = io.WriteString(mac, "asiri-lifecycle-operation:v1\x00"+vaultID+"\x00"+keyStore+"\x00"+operationKey+"\x00"+completedAt.UTC().Format(time.RFC3339Nano))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func controlPlaneStateDigest(link *asiri.ControlPlaneLink) [sha256.Size]byte {
+	encoded, _ := json.Marshal(link)
+	return sha256.Sum256(encoded)
 }
 
 func (s *FileStore) removeLegacyOidcControlPlaneSession() {
@@ -477,6 +742,9 @@ func (s *FileStore) SaveWithAuditLedger() error {
 }
 
 func (s *FileStore) save() error {
+	if s.runtimeSnapshot {
+		return s.saveRuntimeSnapshotChanges()
+	}
 	if err := os.MkdirAll(filepath.Dir(s.Path), 0o700); err != nil {
 		return err
 	}
@@ -492,12 +760,21 @@ func (s *FileStore) save() error {
 	if err := s.requireCurrentStateSnapshot(); err != nil {
 		return err
 	}
+	journalLock, err := acquireStateFileLock(runtimeAuditJournalPath(s.Path))
+	if err != nil {
+		return err
+	}
+	defer journalLock.Close()
+	if err := s.loadRuntimeAuditJournalLocked(); err != nil {
+		return err
+	}
+	s.pruneExpiredAuditEvents(time.Now().UTC())
 	if s.State.CreatedAt.IsZero() {
 		s.State.CreatedAt = time.Now().UTC()
 	}
 	s.State.UpdatedAt = time.Now().UTC()
 	newAuditLedgerKeyAccount := ""
-	if err := s.rebuildAuditLedger(&newAuditLedgerKeyAccount); err != nil {
+	if err := s.persistAuditLedger(&newAuditLedgerKeyAccount); err != nil {
 		if newAuditLedgerKeyAccount != "" {
 			_ = keystore.Delete(newAuditLedgerKeyAccount)
 		}
@@ -513,7 +790,45 @@ func (s *FileStore) save() error {
 	s.loadedStateDigest = sha256.Sum256(bytes)
 	s.loadedStateExists = true
 	s.loadedStateKnown = true
+	if err := truncateRuntimeAuditJournal(s.Path); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (s *FileStore) saveRuntimeSnapshotChanges() error {
+	if controlPlaneStateDigest(s.State.ControlPlane) != s.runtimeControlDigest {
+		if err := s.persistRuntimeControlPlane(); err != nil {
+			return err
+		}
+		s.runtimeControlDigest = controlPlaneStateDigest(s.State.ControlPlane)
+	}
+	return s.appendRuntimeAuditJournal()
+}
+
+func (s *FileStore) persistRuntimeControlPlane() error {
+	latest, release, err := LoadLocked(s.Path)
+	if err != nil {
+		return err
+	}
+	if !sameControlPlaneIdentity(latest.State.ControlPlane, s.State.ControlPlane) {
+		_ = release()
+		return ErrConcurrentStateChange
+	}
+	latest.State.ControlPlane = s.State.ControlPlane
+	saveErr := latest.Save()
+	releaseErr := release()
+	if saveErr != nil {
+		return saveErr
+	}
+	return releaseErr
+}
+
+func sameControlPlaneIdentity(left, right *asiri.ControlPlaneLink) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return left.Origin == right.Origin && left.UserID == right.UserID && left.DeviceID == right.DeviceID && left.ServiceAccountID == right.ServiceAccountID
 }
 
 func (s *FileStore) requireCurrentStateSnapshot() error {
@@ -541,10 +856,29 @@ func (s *FileStore) writeStateFile() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	snapshotPath := runtimeSnapshotPath(s.Path)
+	if err := os.Remove(snapshotPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	if err := writeFileAtomically(s.Path, bytes); err != nil {
 		return nil, err
 	}
+	if err := s.writeRuntimeSnapshot(); err != nil {
+		_ = os.Remove(snapshotPath)
+	}
 	return bytes, nil
+}
+
+func (s *FileStore) writeRuntimeSnapshot() error {
+	state := s.State
+	state.AuditLedger = nil
+	state.AuditRemoteAcks = nil
+	state.Audit = nil
+	bytes, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomically(runtimeSnapshotPath(s.Path), bytes)
 }
 
 func writeFileAtomically(path string, bytes []byte) (resultErr error) {
@@ -586,6 +920,27 @@ func writeFileAtomically(path string, bytes []byte) (resultErr error) {
 }
 
 func (s *FileStore) loadAuditFromLedger(bytes []byte) error {
+	if encoded, err := os.ReadFile(auditLedgerSegmentPath(s.Path)); err == nil {
+		events, segments, digests, loadErr := s.decryptAuditLedgerSegments(encoded)
+		if loadErr != nil {
+			if errors.Is(loadErr, ErrAuditLedgerKeyUnavailable) {
+				s.auditLedgerUnavailable = true
+				s.State.Audit = []asiri.AuditEvent{}
+				return nil
+			}
+			return loadErr
+		}
+		s.State.Audit = events
+		s.State.AuditLedger = nil
+		s.State.AuditLedgerHead = nil
+		s.auditLedgerSegments = segments
+		s.auditLedgerDigests = digests
+		s.auditLedgerExternal = true
+		s.captureAndOverlayAuditRemoteAcks()
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	var persisted persistedAuditFields
 	if err := json.Unmarshal(bytes, &persisted); err != nil {
 		return err
@@ -601,6 +956,7 @@ func (s *FileStore) loadAuditFromLedger(bytes []byte) error {
 			return err
 		}
 		s.State.Audit = events
+		s.captureAndOverlayAuditRemoteAcks()
 		return nil
 	}
 	if s.State.AuditLedgerHead != nil {
@@ -620,7 +976,507 @@ func (s *FileStore) loadAuditFromLedger(bytes []byte) error {
 	if s.State.Audit == nil {
 		s.State.Audit = []asiri.AuditEvent{}
 	}
+	s.captureAndOverlayAuditRemoteAcks()
 	return nil
+}
+
+func (s *FileStore) loadRuntimeAuditJournal() error {
+	lock, err := acquireStateFileLock(runtimeAuditJournalPath(s.Path))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return s.loadRuntimeAuditJournalLocked()
+}
+
+func (s *FileStore) loadRuntimeAuditJournalLocked() error {
+	bytes, err := os.ReadFile(runtimeAuditJournalPath(s.Path))
+	if errors.Is(err, os.ErrNotExist) || len(strings.TrimSpace(string(bytes))) == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	key, err := loadDataKey(auditLedgerDataKeyAccount(s.State.VaultID))
+	if err != nil {
+		if errors.Is(err, keystore.ErrKeyNotFound) {
+			return ErrAuditLedgerKeyUnavailable
+		}
+		return err
+	}
+	existing := make(map[string]string, len(s.State.Audit))
+	for _, event := range s.State.Audit {
+		existing[event.ID] = event.Digest
+	}
+	for lineNumber, line := range strings.Split(strings.TrimSpace(string(bytes)), "\n") {
+		var entry runtimeAuditJournalEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			return fmt.Errorf("local runtime audit journal line %d is invalid: %w", lineNumber+1, err)
+		}
+		if !verifyRuntimeAuditJournalMAC(key, entry) {
+			return fmt.Errorf("local runtime audit journal line %d failed authentication", lineNumber+1)
+		}
+		switch entry.Kind {
+		case "event":
+			if entry.Algorithm != "aes-256-gcm" {
+				return fmt.Errorf("unsupported runtime audit journal algorithm %s", entry.Algorithm)
+			}
+			plaintext, err := decryptWithKey(key, entry.Nonce, entry.Ciphertext, []byte(entry.AAD))
+			if err != nil {
+				return fmt.Errorf("local runtime audit journal decrypt failed: %w", err)
+			}
+			var event asiri.AuditEvent
+			if err := json.Unmarshal(plaintext, &event); err != nil {
+				return fmt.Errorf("local runtime audit journal event is invalid: %w", err)
+			}
+			digest := AuditEventDigest(event)
+			if event.ID != entry.EventID || digest != entry.EventDigest || (event.Digest != "" && event.Digest != digest) {
+				return errors.New("local runtime audit journal event digest mismatch")
+			}
+			event.Digest = digest
+			if previous, ok := existing[event.ID]; ok {
+				if previous != digest {
+					return errors.New("local runtime audit journal event conflicts with the audit ledger")
+				}
+				continue
+			}
+			s.State.Audit = append([]asiri.AuditEvent{event}, s.State.Audit...)
+			existing[event.ID] = digest
+		case "ack":
+			if entry.RemoteAck == nil {
+				return errors.New("local runtime audit journal ack is missing")
+			}
+			s.MarkAuditEventsRemoteAcked([]RemoteAuditAck{{LocalAuditID: entry.EventID, EventDigest: entry.EventDigest, RemoteEventID: entry.RemoteAck.RemoteEventID, SyncedAt: entry.RemoteAck.SyncedAt}})
+		default:
+			return fmt.Errorf("unsupported local runtime audit journal entry %q", entry.Kind)
+		}
+	}
+	return nil
+}
+
+func (s *FileStore) appendRuntimeAuditJournal() error {
+	if len(s.State.Audit) == 0 {
+		return nil
+	}
+	key, _, err := s.auditLedgerKey()
+	if err != nil {
+		return err
+	}
+	if s.runtimeJournaledIDs == nil {
+		s.runtimeJournaledIDs = map[string]struct{}{}
+	}
+	if s.runtimeJournaledAcks == nil {
+		s.runtimeJournaledAcks = map[string]string{}
+	}
+	entries := make([]runtimeAuditJournalEntry, 0, len(s.State.Audit)*2)
+	for index := len(s.State.Audit) - 1; index >= 0; index-- {
+		event := &s.State.Audit[index]
+		s.ensureAuditDigest(event)
+		if _, exists := s.runtimeJournaledIDs[event.ID]; !exists {
+			plaintext, err := json.Marshal(event)
+			if err != nil {
+				return err
+			}
+			aad := fmt.Sprintf("asiri-runtime-audit:v1:%s:%s:%s", s.State.VaultID, event.ID, event.Digest)
+			nonce, ciphertext, err := encryptWithKey(key, plaintext, []byte(aad))
+			if err != nil {
+				return err
+			}
+			entry := runtimeAuditJournalEntry{Kind: "event", EventID: event.ID, EventDigest: event.Digest, Algorithm: "aes-256-gcm", Nonce: nonce, AAD: aad, Ciphertext: ciphertext}
+			entry.MAC = runtimeAuditJournalMAC(key, entry)
+			entries = append(entries, entry)
+		}
+		if event.RemoteSyncedAt != nil {
+			identity := event.RemoteEventID + "\x00" + event.RemoteSyncedAt.UTC().Format(time.RFC3339Nano)
+			if s.runtimeJournaledAcks[event.ID] != identity {
+				ack := asiri.AuditRemoteAck{EventDigest: event.Digest, RemoteEventID: event.RemoteEventID, SyncedAt: *event.RemoteSyncedAt}
+				entry := runtimeAuditJournalEntry{Kind: "ack", EventID: event.ID, EventDigest: event.Digest, RemoteAck: &ack}
+				entry.MAC = runtimeAuditJournalMAC(key, entry)
+				entries = append(entries, entry)
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	lock, err := acquireStateFileLock(runtimeAuditJournalPath(s.Path))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	var encoded strings.Builder
+	for _, entry := range entries {
+		line, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		encoded.Write(line)
+		encoded.WriteByte('\n')
+	}
+	journalPath := runtimeAuditJournalPath(s.Path)
+	if info, err := os.Stat(journalPath); err == nil && info.Mode().Perm()&0o200 == 0 {
+		return os.ErrPermission
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	file, err := os.OpenFile(journalPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(file, encoded.String()); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Kind == "event" {
+			s.runtimeJournaledIDs[entry.EventID] = struct{}{}
+		} else if entry.RemoteAck != nil {
+			s.runtimeJournaledAcks[entry.EventID] = entry.RemoteAck.RemoteEventID + "\x00" + entry.RemoteAck.SyncedAt.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	return nil
+}
+
+func runtimeAuditJournalMAC(key []byte, entry runtimeAuditJournalEntry) string {
+	entry.MAC = ""
+	encoded, _ := json.Marshal(entry)
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(encoded)
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func verifyRuntimeAuditJournalMAC(key []byte, entry runtimeAuditJournalEntry) bool {
+	provided, err := base64.StdEncoding.DecodeString(entry.MAC)
+	if err != nil {
+		return false
+	}
+	expected, err := base64.StdEncoding.DecodeString(runtimeAuditJournalMAC(key, entry))
+	return err == nil && hmac.Equal(provided, expected)
+}
+
+func truncateRuntimeAuditJournal(statePath string) error {
+	err := os.Remove(runtimeAuditJournalPath(statePath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (s *FileStore) persistAuditLedger(newAuditLedgerKeyAccount *string) error {
+	return s.persistSegmentedAuditLedger(newAuditLedgerKeyAccount)
+}
+
+func (s *FileStore) persistSegmentedAuditLedger(_ *string) error {
+	if s.auditLedgerUnavailable {
+		return ErrAuditLedgerKeyUnavailable
+	}
+	if len(s.State.Audit) == 0 {
+		err := os.Remove(auditLedgerSegmentPath(s.Path))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		s.State.AuditLedger = nil
+		s.State.AuditLedgerHead = nil
+		s.auditLedgerSegments = nil
+		s.auditLedgerDigests = nil
+		s.auditLedgerExternal = true
+		return nil
+	}
+	if s.State.VaultID == "" {
+		return errors.New("audit ledger requires an initialized vault")
+	}
+	key, _, err := s.auditLedgerKey()
+	if err != nil {
+		return err
+	}
+	segments := append([]auditLedgerSegment(nil), s.auditLedgerSegments...)
+	persistedCount := len(s.auditLedgerDigests)
+	if !s.canAppendSegmentedAuditLedger() {
+		segments = nil
+		persistedCount = 0
+	}
+	newCount := len(s.State.Audit) - persistedCount
+	if newCount == 0 && s.auditLedgerExternal {
+		s.State.AuditLedger = nil
+		s.State.AuditLedgerHead = nil
+		return nil
+	}
+	if newCount > 0 {
+		newEvents := make([]asiri.AuditEvent, 0, newCount)
+		for index := newCount - 1; index >= 0; index-- {
+			event := s.State.Audit[index]
+			if event.ID == "" {
+				event.ID = NewID("aud")
+			}
+			if event.CreatedAt.IsZero() {
+				event.CreatedAt = time.Now().UTC()
+			}
+			s.ensureAuditDigest(&event)
+			s.State.Audit[index] = event
+			newEvents = append(newEvents, event)
+		}
+		previousHash := ""
+		if len(segments) > 0 {
+			previousHash = segments[len(segments)-1].Hash
+		}
+		sequenceStart := persistedCount + 1
+		for start := 0; start < len(newEvents); start += auditLedgerSegmentMaxEvents {
+			end := start + auditLedgerSegmentMaxEvents
+			if end > len(newEvents) {
+				end = len(newEvents)
+			}
+			segment, buildErr := s.buildAuditLedgerSegment(key, newEvents[start:end], sequenceStart, previousHash)
+			if buildErr != nil {
+				return buildErr
+			}
+			segments = append(segments, segment)
+			previousHash = segment.Hash
+			sequenceStart += segment.EventCount
+		}
+	}
+	lastHash := ""
+	if len(segments) > 0 {
+		lastHash = segments[len(segments)-1].Hash
+	}
+	headHash := auditLedgerHeadHash(len(s.State.Audit), lastHash)
+	headSignature, headSignatureAlg, _, err := s.signAuditLedgerRecord(key, headHash)
+	if err != nil {
+		return err
+	}
+	manifest := auditLedgerSegmentFile{
+		Version:  auditLedgerSegmentVersion,
+		VaultID:  s.State.VaultID,
+		Segments: segments,
+		Head:     asiri.AuditLedgerHead{Count: len(s.State.Audit), Hash: headHash, Signature: headSignature, SignatureAlg: headSignatureAlg, UpdatedAt: time.Now().UTC()},
+	}
+	encoded, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomically(auditLedgerSegmentPath(s.Path), encoded); err != nil {
+		return err
+	}
+	s.State.AuditLedger = nil
+	s.State.AuditLedgerHead = nil
+	s.auditLedgerSegments = segments
+	s.auditLedgerDigests = make([]string, 0, len(s.State.Audit))
+	for index := len(s.State.Audit) - 1; index >= 0; index-- {
+		s.auditLedgerDigests = append(s.auditLedgerDigests, AuditEventDigest(s.State.Audit[index]))
+	}
+	s.auditLedgerExternal = true
+	return nil
+}
+
+func (s *FileStore) canAppendSegmentedAuditLedger() bool {
+	if !s.auditLedgerExternal || len(s.auditLedgerSegments) == 0 {
+		return false
+	}
+	persistedCount := 0
+	for _, segment := range s.auditLedgerSegments {
+		persistedCount += segment.EventCount
+	}
+	if persistedCount != len(s.auditLedgerDigests) || len(s.State.Audit) < persistedCount {
+		return false
+	}
+	for ledgerIndex, digest := range s.auditLedgerDigests {
+		event := s.State.Audit[len(s.State.Audit)-1-ledgerIndex]
+		if event.ID == "" || AuditEventDigest(event) != digest {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *FileStore) buildAuditLedgerSegment(key []byte, events []asiri.AuditEvent, sequenceStart int, previousHash string) (auditLedgerSegment, error) {
+	plaintext, err := json.Marshal(events)
+	if err != nil {
+		return auditLedgerSegment{}, err
+	}
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := writer.Write(plaintext); err != nil {
+		return auditLedgerSegment{}, err
+	}
+	if err := writer.Close(); err != nil {
+		return auditLedgerSegment{}, err
+	}
+	aad := fmt.Sprintf("asiri-audit-segment:v2:%s:%d:%d:%s", s.State.VaultID, sequenceStart, len(events), previousHash)
+	nonce, ciphertext, err := encryptWithKey(key, compressed.Bytes(), []byte(aad))
+	if err != nil {
+		return auditLedgerSegment{}, err
+	}
+	segment := auditLedgerSegment{SequenceStart: sequenceStart, EventCount: len(events), PreviousHash: previousHash, Algorithm: "gzip+aes-256-gcm", Nonce: nonce, AAD: aad, Ciphertext: ciphertext, CreatedAt: events[len(events)-1].CreatedAt}
+	segment.Hash = auditLedgerSegmentHash(segment)
+	segment.Signature, segment.SignatureAlg, _, err = s.signAuditLedgerRecord(key, segment.Hash)
+	return segment, err
+}
+
+func (s *FileStore) decryptAuditLedgerSegments(encoded []byte) ([]asiri.AuditEvent, []auditLedgerSegment, []string, error) {
+	var manifest auditLedgerSegmentFile
+	if err := json.Unmarshal(encoded, &manifest); err != nil {
+		return nil, nil, nil, fmt.Errorf("local segmented audit ledger is invalid: %w", err)
+	}
+	if manifest.Version != auditLedgerSegmentVersion || manifest.VaultID != s.State.VaultID {
+		return nil, nil, nil, errors.New("local segmented audit ledger identity is invalid")
+	}
+	key, err := loadDataKey(auditLedgerDataKeyAccount(s.State.VaultID))
+	if err != nil {
+		if errors.Is(err, keystore.ErrKeyNotFound) {
+			return nil, nil, nil, ErrAuditLedgerKeyUnavailable
+		}
+		return nil, nil, nil, err
+	}
+	events := make([]asiri.AuditEvent, 0, manifest.Head.Count)
+	digests := make([]string, 0, manifest.Head.Count)
+	previousHash := ""
+	expectedSequence := 1
+	for _, segment := range manifest.Segments {
+		if segment.SequenceStart != expectedSequence || segment.EventCount < 1 || segment.EventCount > auditLedgerSegmentMaxEvents || segment.PreviousHash != previousHash {
+			return nil, nil, nil, errors.New("local segmented audit ledger sequence is invalid")
+		}
+		if segment.Algorithm != "gzip+aes-256-gcm" || auditLedgerSegmentHash(segment) != segment.Hash {
+			return nil, nil, nil, errors.New("local segmented audit ledger hash is invalid")
+		}
+		if err := s.verifyAuditLedgerRecord(key, asiri.AuditLedgerRecord{Hash: segment.Hash, Signature: segment.Signature, SignatureAlg: segment.SignatureAlg}); err != nil {
+			return nil, nil, nil, err
+		}
+		compressed, err := decryptWithKey(key, segment.Nonce, segment.Ciphertext, []byte(segment.AAD))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("local segmented audit ledger decrypt failed: %w", err)
+		}
+		reader, err := gzip.NewReader(bytes.NewReader(compressed))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("local segmented audit ledger compression is invalid: %w", err)
+		}
+		plaintext, readErr := io.ReadAll(io.LimitReader(reader, auditLedgerSegmentMaxBytes+1))
+		closeErr := reader.Close()
+		if readErr != nil {
+			return nil, nil, nil, readErr
+		}
+		if closeErr != nil {
+			return nil, nil, nil, closeErr
+		}
+		if len(plaintext) > auditLedgerSegmentMaxBytes {
+			return nil, nil, nil, errors.New("local segmented audit ledger segment is too large")
+		}
+		var segmentEvents []asiri.AuditEvent
+		if err := json.Unmarshal(plaintext, &segmentEvents); err != nil || len(segmentEvents) != segment.EventCount {
+			return nil, nil, nil, errors.New("local segmented audit ledger event count is invalid")
+		}
+		for _, event := range segmentEvents {
+			if event.ID == "" {
+				return nil, nil, nil, errors.New("local segmented audit ledger event id is missing")
+			}
+			digest := AuditEventDigest(event)
+			if event.Digest != "" && event.Digest != digest {
+				return nil, nil, nil, errors.New("local segmented audit ledger event digest mismatch")
+			}
+			event.Digest = digest
+			events = append(events, event)
+			digests = append(digests, digest)
+		}
+		previousHash = segment.Hash
+		expectedSequence += segment.EventCount
+	}
+	if manifest.Head.Count != len(events) || manifest.Head.Hash != auditLedgerHeadHash(len(events), previousHash) {
+		return nil, nil, nil, errors.New("local segmented audit ledger head mismatch")
+	}
+	if err := s.verifyAuditLedgerRecord(key, asiri.AuditLedgerRecord{Hash: manifest.Head.Hash, Signature: manifest.Head.Signature, SignatureAlg: manifest.Head.SignatureAlg}); err != nil {
+		return nil, nil, nil, err
+	}
+	for left, right := 0, len(events)-1; left < right; left, right = left+1, right-1 {
+		events[left], events[right] = events[right], events[left]
+	}
+	return events, manifest.Segments, digests, nil
+}
+
+func auditLedgerSegmentHash(segment auditLedgerSegment) string {
+	payload := struct {
+		SequenceStart int       `json:"sequenceStart"`
+		EventCount    int       `json:"eventCount"`
+		PreviousHash  string    `json:"previousHash"`
+		Algorithm     string    `json:"algorithm"`
+		Nonce         string    `json:"nonce"`
+		AAD           string    `json:"aad"`
+		Ciphertext    string    `json:"ciphertext"`
+		CreatedAt     time.Time `json:"createdAt"`
+	}{segment.SequenceStart, segment.EventCount, segment.PreviousHash, segment.Algorithm, segment.Nonce, segment.AAD, segment.Ciphertext, segment.CreatedAt}
+	encoded, _ := json.Marshal(payload)
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:])
+}
+
+func (s *FileStore) pruneExpiredAuditEvents(now time.Time) {
+	if s.State.ControlPlane == nil || s.State.ControlPlane.AuditRetentionDays < 1 || len(s.State.Audit) == 0 {
+		return
+	}
+	cutoff := now.Add(-time.Duration(s.State.ControlPlane.AuditRetentionDays) * 24 * time.Hour)
+	kept := s.State.Audit[:0]
+	for _, event := range s.State.Audit {
+		if event.CreatedAt.Before(cutoff) {
+			delete(s.State.AuditRemoteAcks, event.ID)
+			continue
+		}
+		kept = append(kept, event)
+	}
+	s.State.Audit = kept
+}
+
+func (s *FileStore) canAppendAuditLedger() bool {
+	recordCount := len(s.State.AuditLedger)
+	if recordCount == 0 || len(s.auditLedgerDigests) != recordCount || len(s.State.Audit) < recordCount {
+		return false
+	}
+	if s.State.AuditLedgerHead == nil || s.State.AuditLedgerHead.Count != recordCount {
+		return false
+	}
+	newCount := len(s.State.Audit) - recordCount
+	for ledgerIndex, record := range s.State.AuditLedger {
+		event := s.State.Audit[len(s.State.Audit)-1-ledgerIndex]
+		if event.ID != record.EventID || AuditEventDigest(event) != s.auditLedgerDigests[ledgerIndex] {
+			return false
+		}
+	}
+	for index := 0; index < newCount; index++ {
+		if s.State.Audit[index].ID == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *FileStore) appendAuditLedger() error {
+	newCount := len(s.State.Audit) - len(s.State.AuditLedger)
+	if newCount == 0 {
+		return nil
+	}
+	key, _, err := s.auditLedgerKey()
+	if err != nil {
+		return err
+	}
+	previousHash := s.State.AuditLedger[len(s.State.AuditLedger)-1].Hash
+	sequence := len(s.State.AuditLedger) + 1
+	for index := newCount - 1; index >= 0; index-- {
+		event := s.State.Audit[index]
+		s.ensureAuditDigest(&event)
+		record, err := s.buildAuditLedgerRecord(key, event, sequence, previousHash)
+		if err != nil {
+			return err
+		}
+		s.State.Audit[index] = event
+		s.State.AuditLedger = append(s.State.AuditLedger, record)
+		s.auditLedgerDigests = append(s.auditLedgerDigests, event.Digest)
+		previousHash = record.Hash
+		sequence++
+	}
+	return s.updateAuditLedgerHead(key, previousHash)
 }
 
 func (s *FileStore) rebuildAuditLedger(newAuditLedgerKeyAccount *string) error {
@@ -664,36 +1520,52 @@ func (s *FileStore) rebuildAuditLedger(newAuditLedgerKeyAccount *string) error {
 			return err
 		}
 		record := asiri.AuditLedgerRecord{
-			Sequence:     sequence,
-			EventID:      event.ID,
-			PreviousHash: previousHash,
-			Algorithm:    "aes-256-gcm",
-			Nonce:        nonce,
-			AAD:          aad,
-			Ciphertext:   ciphertext,
-			CreatedAt:    event.CreatedAt,
+			Sequence: sequence, EventID: event.ID, PreviousHash: previousHash,
+			Algorithm: "aes-256-gcm", Nonce: nonce, AAD: aad, Ciphertext: ciphertext, CreatedAt: event.CreatedAt,
 		}
 		record.Hash = auditLedgerRecordHash(record)
 		signature, signatureAlg, signerDeviceID, err := s.signAuditLedgerRecord(key, record.Hash)
 		if err != nil {
 			return err
 		}
-		record.Signature = signature
-		record.SignatureAlg = signatureAlg
-		record.SignerDeviceID = signerDeviceID
+		record.Signature, record.SignatureAlg, record.SignerDeviceID = signature, signatureAlg, signerDeviceID
 		records = append(records, record)
 		previousHash = record.Hash
 		s.State.Audit[index] = event
 		sequence++
 	}
 	s.State.AuditLedger = records
-	headHash := auditLedgerHeadHash(len(records), previousHash)
+	s.auditLedgerDigests = make([]string, len(records))
+	for index := range records {
+		s.auditLedgerDigests[index] = s.State.Audit[len(s.State.Audit)-1-index].Digest
+	}
+	return s.updateAuditLedgerHead(key, previousHash)
+}
+
+func (s *FileStore) buildAuditLedgerRecord(key []byte, event asiri.AuditEvent, sequence int, previousHash string) (asiri.AuditLedgerRecord, error) {
+	plaintext, err := json.Marshal(event)
+	if err != nil {
+		return asiri.AuditLedgerRecord{}, err
+	}
+	aad := fmt.Sprintf("asiri-audit-ledger:v1:%s:%d:%s", s.State.VaultID, sequence, previousHash)
+	nonce, ciphertext, err := encryptWithKey(key, plaintext, []byte(aad))
+	if err != nil {
+		return asiri.AuditLedgerRecord{}, err
+	}
+	record := asiri.AuditLedgerRecord{Sequence: sequence, EventID: event.ID, PreviousHash: previousHash, Algorithm: "aes-256-gcm", Nonce: nonce, AAD: aad, Ciphertext: ciphertext, CreatedAt: event.CreatedAt}
+	record.Hash = auditLedgerRecordHash(record)
+	record.Signature, record.SignatureAlg, record.SignerDeviceID, err = s.signAuditLedgerRecord(key, record.Hash)
+	return record, err
+}
+
+func (s *FileStore) updateAuditLedgerHead(key []byte, previousHash string) error {
+	headHash := auditLedgerHeadHash(len(s.State.AuditLedger), previousHash)
 	signature, signatureAlg, signerDeviceID, err := s.signAuditLedgerRecord(key, headHash)
 	if err != nil {
 		return err
 	}
 	s.State.AuditLedgerHead = &asiri.AuditLedgerHead{
-		Count:          len(records),
+		Count:          len(s.State.AuditLedger),
 		Hash:           headHash,
 		Signature:      signature,
 		SignatureAlg:   signatureAlg,
@@ -712,6 +1584,7 @@ func (s *FileStore) decryptAuditLedger(records []asiri.AuditLedgerRecord) ([]asi
 		return nil, err
 	}
 	events := make([]asiri.AuditEvent, 0, len(records))
+	digests := make([]string, 0, len(records))
 	previousHash := ""
 	for index, record := range records {
 		if record.Sequence != index+1 {
@@ -746,6 +1619,7 @@ func (s *FileStore) decryptAuditLedger(records []asiri.AuditLedgerRecord) ([]asi
 		}
 		event.Digest = AuditEventDigest(event)
 		events = append(events, event)
+		digests = append(digests, event.Digest)
 		previousHash = record.Hash
 	}
 	if err := s.verifyAuditLedgerHead(key, len(records), previousHash); err != nil {
@@ -754,7 +1628,29 @@ func (s *FileStore) decryptAuditLedger(records []asiri.AuditLedgerRecord) ([]asi
 	for left, right := 0, len(events)-1; left < right; left, right = left+1, right-1 {
 		events[left], events[right] = events[right], events[left]
 	}
+	s.auditLedgerDigests = digests
 	return events, nil
+}
+
+func (s *FileStore) captureAndOverlayAuditRemoteAcks() {
+	if s.State.AuditRemoteAcks == nil {
+		s.State.AuditRemoteAcks = map[string]asiri.AuditRemoteAck{}
+	}
+	for index := range s.State.Audit {
+		event := &s.State.Audit[index]
+		if event.RemoteSyncedAt != nil {
+			s.State.AuditRemoteAcks[event.ID] = asiri.AuditRemoteAck{
+				EventDigest: event.Digest, RemoteEventID: event.RemoteEventID, SyncedAt: *event.RemoteSyncedAt,
+			}
+		}
+		ack, ok := s.State.AuditRemoteAcks[event.ID]
+		if !ok || (ack.EventDigest != "" && ack.EventDigest != event.Digest) {
+			continue
+		}
+		event.RemoteEventID = ack.RemoteEventID
+		value := ack.SyncedAt
+		event.RemoteSyncedAt = &value
+	}
 }
 
 func (s *FileStore) auditLedgerKey() ([]byte, string, error) {
@@ -1352,6 +2248,7 @@ func (s *FileStore) LinkControlPlaneForDevice(origin, workspaceID, workspaceSlug
 		RefreshTokenAccount:  refreshAccount,
 		AccessTokenExpiresAt: accessExpiry,
 		RefreshExpiresAt:     refreshExpiry,
+		AuditRetentionDays:   7,
 		LinkedAt:             time.Now().UTC(),
 	}
 	s.State.LocalDeviceID = localDeviceID
@@ -1421,6 +2318,7 @@ func (s *FileStore) LinkServiceAccountControlPlane(origin, workspaceID, workspac
 		RefreshTokenAccount:  refreshAccount,
 		AccessTokenExpiresAt: expiresAt,
 		RefreshExpiresAt:     refreshExpiry,
+		AuditRetentionDays:   7,
 		LinkedAt:             time.Now().UTC(),
 	}
 	s.State.LocalDeviceID = localDeviceID
@@ -1517,13 +2415,13 @@ func (s *FileStore) RemoteSecretVersionsForRefsWithRecovery(workspaceID, workspa
 			if err != nil {
 				return nil, err
 			}
-			wrapped, err := wrapKeyToDevice(dataKey, *device, remoteDeviceID)
+			wrapped, err := s.wrapKeyToPublicKey(dataKey, device.EncryptionPublicKey, remoteDeviceID)
 			if err != nil {
 				return nil, err
 			}
 			wrappedKeys := []RemoteWrappedKey{wrapped}
 			if recovery != nil {
-				recoveryWrapped, err := recoveryWrappedDataKey(dataKey, *recovery)
+				recoveryWrapped, err := s.wrapKeyToPublicKeyWithOptions(dataKey, recovery.PublicKey, recovery.RecipientID, "recovery", "recovery-hkdf-aes256gcm", "asiri recovery wrap", "asiri-recovery-wrap:")
 				if err != nil {
 					return nil, err
 				}
@@ -2217,7 +3115,7 @@ func (s *FileStore) RemoteWrappedKeyForRemoteVersionPublicKey(remoteDeviceID str
 	if err != nil {
 		return RemoteWrappedKey{}, err
 	}
-	return wrapKeyToPublicKey(dataKey, encryptionPublicKey, targetRemoteDeviceID)
+	return s.wrapKeyToPublicKey(dataKey, encryptionPublicKey, targetRemoteDeviceID)
 }
 
 func recoveryWrappedDataKey(dataKey []byte, recovery asiri.RecoveryConfig) (RemoteWrappedKey, error) {
@@ -2749,7 +3647,7 @@ func (s *FileStore) RemoteWrappedKeyForSecretVersionPublicKey(workspaceID, scope
 	if err != nil {
 		return RemoteWrappedKey{}, err
 	}
-	return wrapKeyToPublicKey(dataKey, encryptionPublicKey, remoteDeviceID)
+	return s.wrapKeyToPublicKey(dataKey, encryptionPublicKey, remoteDeviceID)
 }
 
 func (s *FileStore) RefreshControlPlane(accessToken string, expiresIn int, refreshExpiresAt string) error {
@@ -2772,8 +3670,18 @@ func (s *FileStore) RefreshControlPlane(accessToken string, expiresIn int, refre
 	}
 	s.State.ControlPlane.AccessTokenExpiresAt = expiresAt
 	s.State.ControlPlane.RefreshExpiresAt = refreshExpiry
-	s.Audit(s.State.UserID, "control_plane_session_refreshed", "allowed", "", "", "session refreshed", map[string]string{"origin": s.State.ControlPlane.Origin, "workspace": s.State.ControlPlane.WorkspaceSlug})
 	return s.Save()
+}
+
+func (s *FileStore) SetAuditRetentionDays(days int) error {
+	if days < 1 || days > 3650 {
+		return errors.New("control plane returned an invalid audit retention policy")
+	}
+	if s.State.ControlPlane == nil {
+		return errors.New("asiri is not linked to a control plane")
+	}
+	s.State.ControlPlane.AuditRetentionDays = days
+	return nil
 }
 
 func (s *FileStore) ClearControlPlane() error {
@@ -2808,6 +3716,7 @@ func (s *FileStore) QuarantineLocalKeys(reason string) error {
 	accounts := s.allKeyRefAccounts()
 	deleteErr := deleteKeyAccounts(accounts)
 	s.State.KeyRefs = []asiri.KeyRef{}
+	s.keyRefAccounts = nil
 	s.State.ControlPlane = nil
 	now := time.Now().UTC()
 	for i := range s.State.Devices {
@@ -2873,12 +3782,19 @@ func (s *FileStore) DeletePlatformKeys() error {
 }
 
 func (s *FileStore) addKeyRef(purpose, account string) {
-	for _, ref := range s.State.KeyRefs {
-		if ref.Account == account {
-			return
+	if s.keyRefAccounts == nil {
+		s.keyRefAccounts = make(map[string]struct{}, len(s.State.KeyRefs)+1)
+		for _, ref := range s.State.KeyRefs {
+			if ref.Account != "" {
+				s.keyRefAccounts[ref.Account] = struct{}{}
+			}
 		}
 	}
+	if _, exists := s.keyRefAccounts[account]; exists {
+		return
+	}
 	s.State.KeyRefs = append(s.State.KeyRefs, asiri.KeyRef{Purpose: purpose, Account: account})
+	s.keyRefAccounts[account] = struct{}{}
 }
 
 func (s *FileStore) deleteControlPlaneTokens(link *asiri.ControlPlaneLink) {
@@ -2944,6 +3860,11 @@ func (s *FileStore) removeKeyRefs(accounts ...string) {
 		}
 	}
 	s.State.KeyRefs = refs
+	if s.keyRefAccounts != nil {
+		for account := range remove {
+			delete(s.keyRefAccounts, account)
+		}
+	}
 }
 
 func parseControlPlaneExpiry(value string, fallback time.Duration) (time.Time, error) {
@@ -2995,6 +3916,7 @@ func (s *FileStore) MarkAuditEventFailed(id, reason string) bool {
 		s.State.Audit[index].Reason = reason
 		s.State.Audit[index].RemoteEventID = ""
 		s.State.Audit[index].RemoteSyncedAt = nil
+		delete(s.State.AuditRemoteAcks, id)
 		s.State.Audit[index].Digest = AuditEventDigest(s.State.Audit[index])
 		return true
 	}
@@ -3024,6 +3946,10 @@ func (s *FileStore) MarkAuditEventsRemoteAcked(acks []RemoteAuditAck) {
 			value = time.Now().UTC()
 		}
 		s.State.Audit[index].RemoteSyncedAt = &value
+		if s.State.AuditRemoteAcks == nil {
+			s.State.AuditRemoteAcks = map[string]asiri.AuditRemoteAck{}
+		}
+		s.State.AuditRemoteAcks[ack.LocalAuditID] = asiri.AuditRemoteAck{EventDigest: s.State.Audit[index].Digest, RemoteEventID: ack.RemoteEventID, SyncedAt: value}
 	}
 }
 
@@ -3039,6 +3965,11 @@ func (s *FileStore) MarkAuditEventsRemoteSynced(ids []string, syncedAt time.Time
 		if selected[s.State.Audit[index].ID] {
 			value := syncedAt
 			s.State.Audit[index].RemoteSyncedAt = &value
+			s.ensureAuditDigest(&s.State.Audit[index])
+			if s.State.AuditRemoteAcks == nil {
+				s.State.AuditRemoteAcks = map[string]asiri.AuditRemoteAck{}
+			}
+			s.State.AuditRemoteAcks[s.State.Audit[index].ID] = asiri.AuditRemoteAck{EventDigest: s.State.Audit[index].Digest, SyncedAt: value}
 		}
 	}
 }
@@ -3403,18 +4334,50 @@ func wrapKeyToPublicKey(key []byte, encryptionPublicKey string, remoteDeviceID s
 }
 
 func wrapKeyToPublicKeyWithOptions(key []byte, encryptionPublicKey string, recipientID string, recipientType string, wrapAlgorithm string, hkdfLabel string, aadPrefix string) (RemoteWrappedKey, error) {
-	publicBytes, err := base64.StdEncoding.DecodeString(encryptionPublicKey)
+	publicKey, err := parseEncryptionPublicKey(encryptionPublicKey)
 	if err != nil {
 		return RemoteWrappedKey{}, err
+	}
+	return wrapKeyToParsedPublicKeyWithOptions(key, publicKey, recipientID, recipientType, wrapAlgorithm, hkdfLabel, aadPrefix)
+}
+
+func (s *FileStore) wrapKeyToPublicKey(key []byte, encryptionPublicKey string, remoteDeviceID string) (RemoteWrappedKey, error) {
+	return s.wrapKeyToPublicKeyWithOptions(key, encryptionPublicKey, remoteDeviceID, "device", "p256-hkdf-aes256gcm", "asiri p256 wrap", "asiri-wrap:")
+}
+
+func (s *FileStore) wrapKeyToPublicKeyWithOptions(key []byte, encodedPublicKey string, recipientID string, recipientType string, wrapAlgorithm string, hkdfLabel string, aadPrefix string) (RemoteWrappedKey, error) {
+	publicKey := s.encryptionPublicKeys[encodedPublicKey]
+	if publicKey == nil {
+		var err error
+		publicKey, err = parseEncryptionPublicKey(encodedPublicKey)
+		if err != nil {
+			return RemoteWrappedKey{}, err
+		}
+		if s.encryptionPublicKeys == nil {
+			s.encryptionPublicKeys = map[string]*ecdsa.PublicKey{}
+		}
+		s.encryptionPublicKeys[encodedPublicKey] = publicKey
+	}
+	return wrapKeyToParsedPublicKeyWithOptions(key, publicKey, recipientID, recipientType, wrapAlgorithm, hkdfLabel, aadPrefix)
+}
+
+func parseEncryptionPublicKey(encoded string) (*ecdsa.PublicKey, error) {
+	publicBytes, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, err
 	}
 	parsed, err := x509.ParsePKIXPublicKey(publicBytes)
 	if err != nil {
-		return RemoteWrappedKey{}, err
+		return nil, err
 	}
 	publicKey, ok := parsed.(*ecdsa.PublicKey)
 	if !ok || publicKey.Curve != elliptic.P256() {
-		return RemoteWrappedKey{}, errors.New("device encryption key must be P-256")
+		return nil, errors.New("device encryption key must be P-256")
 	}
+	return publicKey, nil
+}
+
+func wrapKeyToParsedPublicKeyWithOptions(key []byte, publicKey *ecdsa.PublicKey, recipientID string, recipientType string, wrapAlgorithm string, hkdfLabel string, aadPrefix string) (RemoteWrappedKey, error) {
 	ephemeral, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return RemoteWrappedKey{}, err

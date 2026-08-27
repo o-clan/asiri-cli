@@ -474,6 +474,29 @@ func commitRemotePushBatch(st *store.FileStore, origin, orgID, accessToken strin
 	return postJSONBearerEncoded(st, endpoint, accessToken, encoded, nil)
 }
 
+func commitRemoteRewrapBatch(st *store.FileStore, origin, orgID, accessToken string, rewraps []pushRewrapCandidate) (bool, error) {
+	entries := make([]remotePushBatchRewrap, 0, len(rewraps))
+	for _, candidate := range rewraps {
+		entries = append(entries, remotePushBatchRewrap{SecretID: candidate.SecretID, WrappedKeys: candidate.Missing})
+	}
+	encoded, err := encodeRemotePushBatch(remotePushBatchRequest{OrgID: orgID, Uploads: []store.RemoteSecretVersion{}, Rewraps: entries}, remotePushBatchMaxBytes)
+	if err != nil {
+		return false, err
+	}
+	endpoint := strings.TrimRight(origin, "/") + "/v1/secrets/batch"
+	status, err := postJSONBearerEncodedStatusWithClient(st, http.DefaultClient, endpoint, accessToken, encoded, nil)
+	if err != nil {
+		return false, err
+	}
+	if status == http.StatusNotFound {
+		return false, nil
+	}
+	if status < 200 || status >= 300 {
+		return false, fmt.Errorf("control plane returned HTTP %d", status)
+	}
+	return true, nil
+}
+
 func encodeRemotePushBatch(request remotePushBatchRequest, maxBytes int) ([]byte, error) {
 	encoded, err := json.Marshal(request)
 	if err != nil {

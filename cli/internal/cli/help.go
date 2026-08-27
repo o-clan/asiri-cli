@@ -210,9 +210,11 @@ func (a App) helpFor(path []string) int {
 	case "broker start":
 		fmt.Fprint(a.Out, "Usage: asiri broker start --workspace <slug> [--label <audit-label>] [--socket <path>|--listen <addr>] [--client-file <path>] [--token-ttl <duration>] [--idle-timeout <duration>] [--max-runtime <duration>] [--once]\n\nStarts the local broker. Labels only annotate audit events. --agent remains a compatibility alias for --label. With --once, handles one request and exits.\n")
 	case "audit":
-		fmt.Fprint(a.Out, "Usage: asiri audit tail --workspace <slug> [--limit N]\n\nShows recent local audit events for one explicit workspace.\n")
+		fmt.Fprint(a.Out, "Usage:\n  asiri audit tail --workspace <slug> [--limit N]\n  asiri audit push --workspace <slug> --endpoint <otlp-logs-url> [--bearer-env <name>|--header-name <x-name> --header-env <name>] [--limit N] [--timeout seconds]\n\nShows recent local events or pushes retained local audit events directly to an OTLP/HTTP protobuf collector. Credentials are read from environment variables and never accepted as command arguments.\n")
 	case "audit tail":
 		fmt.Fprint(a.Out, "Usage: asiri audit tail --workspace <slug> [--limit N]\n\nShows the most recent local audit events for one explicit workspace, newest first.\n")
+	case "audit push":
+		fmt.Fprint(a.Out, "Usage: asiri audit push --workspace <slug> --endpoint <otlp-logs-url> [--bearer-env <name>|--header-name <x-name> --header-env <name>] [--limit N] [--timeout seconds]\n\nPushes retained local audit events oldest first in batches of 100 using OTLP/HTTP protobuf with gzip. Delivery is at least once; use the stable asiri.audit.event_id attribute to deduplicate.\n")
 	case "cache":
 		fmt.Fprint(a.Out, "Usage: asiri cache wipe\n\nAlias for local wipe. Deletes local state and Asiri key material for this machine.\n")
 	case "cache wipe":

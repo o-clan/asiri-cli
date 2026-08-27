@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/o-clan/asiri/cli/internal/asiri"
@@ -154,9 +156,6 @@ func (a App) runWithEnvMappings(st *store.FileStore, target workspacePathTarget,
 		}
 		env = append(env, item.EnvName+"="+value)
 	}
-	if err := st.Save(); err != nil {
-		return a.fail(err)
-	}
 	return a.execChild(remaining[cmdIndex], remaining[cmdIndex+1:], env)
 }
 
@@ -206,9 +205,6 @@ func (a App) runWithUnsafeArgv(st *store.FileStore, target workspacePathTarget, 
 			return a.fail(err)
 		}
 		resolvedArgs[i+1] = resolved
-	}
-	if err := st.Save(); err != nil {
-		return a.fail(err)
 	}
 	return a.execChild(resolvedArgs[0], resolvedArgs[1:], os.Environ())
 }
@@ -502,53 +498,103 @@ func (a App) gatePreparedSecretReleases(st *store.FileStore, actor string, relea
 			bufferedReleases = append(bufferedReleases, release)
 		}
 	}
-	strictEventIDs := make([]string, 0, len(strictReleases))
-	strictReleasesByEventID := map[string]preparedSecretRelease{}
-	for _, release := range strictReleases {
-		st.Audit(actor, release.AuditAction, "allowed", release.Secret.Scope, release.Secret.NameHash, release.AuditReason, release.Metadata)
-		eventID := st.LatestAuditEventID()
-		strictEventIDs = append(strictEventIDs, eventID)
-		strictReleasesByEventID[eventID] = release
-	}
-	if len(strictEventIDs) > 0 {
-		if err := st.SaveWithAuditLedger(); err != nil {
+	strictEvents, strictReleasesByEventID := appendPreparedReleaseAuditGroups(st, actor, strictReleases)
+	if len(strictEvents) > 0 {
+		if err := a.saveRuntimeAuditAppendsWithRetry(st, strictEvents); err != nil {
 			return err
 		}
-		strictEvents := make([]asiri.AuditEvent, 0, len(strictEventIDs))
-		for _, eventID := range strictEventIDs {
-			event, ok := st.AuditEventByID(eventID)
-			if !ok {
-				return errors.New("strict audit event missing after local append")
-			}
-			strictEvents = append(strictEvents, event)
-		}
 		if err := a.syncRuntimeAuditStrictBatch(st, strictEvents); err != nil {
+			failedEvents := make([]asiri.AuditEvent, 0, len(strictEvents))
 			for _, event := range strictEvents {
-				release := strictReleasesByEventID[event.ID]
-				failedMetadata := copyStringMap(release.Metadata)
+				group := strictReleasesByEventID[event.ID]
+				failedMetadata := copyStringMap(event.Metadata)
 				if failedMetadata == nil {
 					failedMetadata = map[string]string{}
 				}
 				failedMetadata["blockedLocalAuditId"] = event.ID
 				failedMetadata["blockedEventDigest"] = event.Digest
-				st.Audit(actor, release.AuditAction, "failed", release.Secret.Scope, release.Secret.NameHash, "secret release blocked because strict audit ack failed: "+err.Error(), failedMetadata)
+				st.Audit(actor, event.Action, "failed", event.Scope, event.SecretNameHash, "secret release blocked because strict audit ack failed: "+err.Error(), failedMetadata)
+				failedEvent, ok := st.AuditEventByID(st.LatestAuditEventID())
+				if ok && len(group) > 0 {
+					failedEvents = append(failedEvents, failedEvent)
+				}
 			}
-			if saveErr := st.SaveWithAuditLedger(); saveErr != nil {
+			if saveErr := a.saveRuntimeAuditAppendsWithRetry(st, failedEvents); saveErr != nil {
 				return fmt.Errorf("strict audit ack required before secret release: %w; failed to persist failed audit record: %v", err, saveErr)
 			}
 			return fmt.Errorf("strict audit ack required before secret release: %w", err)
 		}
 	}
-	for _, release := range bufferedReleases {
-		st.Audit(actor, release.AuditAction, "allowed", release.Secret.Scope, release.Secret.NameHash, release.AuditReason, release.Metadata)
-	}
+	bufferedEvents, _ := appendPreparedReleaseAuditGroups(st, actor, bufferedReleases)
 	if len(bufferedReleases) > 0 {
-		if err := st.SaveWithAuditLedger(); err != nil {
+		if err := a.saveRuntimeAuditAppendsWithRetry(st, bufferedEvents); err != nil {
 			return err
 		}
 		a.syncRuntimeAuditBestEffort(st)
 	}
 	return nil
+}
+
+const preparedReleaseAuditGroupMaxSecrets = 50
+
+func appendPreparedReleaseAuditGroups(st *store.FileStore, actor string, releases []preparedSecretRelease) ([]asiri.AuditEvent, map[string][]preparedSecretRelease) {
+	type releaseGroup struct {
+		releases []preparedSecretRelease
+	}
+	groupsByKey := map[string]*releaseGroup{}
+	groupOrder := []string{}
+	for _, release := range releases {
+		metadata, _ := json.Marshal(release.Metadata)
+		key := release.AuditAction + "\x00" + release.AuditReason + "\x00" + string(metadata)
+		if groupsByKey[key] == nil {
+			groupsByKey[key] = &releaseGroup{}
+			groupOrder = append(groupOrder, key)
+		}
+		groupsByKey[key].releases = append(groupsByKey[key].releases, release)
+	}
+	events := []asiri.AuditEvent{}
+	releasesByEventID := map[string][]preparedSecretRelease{}
+	for _, key := range groupOrder {
+		group := groupsByKey[key].releases
+		groupID := store.NewID("agrp")
+		parts := (len(group) + preparedReleaseAuditGroupMaxSecrets - 1) / preparedReleaseAuditGroupMaxSecrets
+		for start := 0; start < len(group); start += preparedReleaseAuditGroupMaxSecrets {
+			end := start + preparedReleaseAuditGroupMaxSecrets
+			if end > len(group) {
+				end = len(group)
+			}
+			chunk := group[start:end]
+			first := chunk[0]
+			scope := first.Secret.Scope
+			hashes := make([]string, 0, len(chunk))
+			for _, release := range chunk {
+				if release.Secret.Scope != scope {
+					scope = ""
+				}
+				hashes = append(hashes, release.Secret.NameHash)
+			}
+			sort.Strings(hashes)
+			metadata := copyStringMap(first.Metadata)
+			secretNameHash := first.Secret.NameHash
+			if len(chunk) > 1 || parts > 1 {
+				if metadata == nil {
+					metadata = map[string]string{}
+				}
+				metadata["auditGroupId"] = groupID
+				metadata["auditGroupPart"] = fmt.Sprintf("%d", start/preparedReleaseAuditGroupMaxSecrets+1)
+				metadata["auditGroupParts"] = fmt.Sprintf("%d", parts)
+				metadata["secretCount"] = fmt.Sprintf("%d", len(chunk))
+				metadata["secretNameHashes"] = strings.Join(hashes, ",")
+				secretNameHash = ""
+			}
+			st.Audit(actor, first.AuditAction, "allowed", scope, secretNameHash, first.AuditReason, metadata)
+			if event, ok := st.AuditEventByID(st.LatestAuditEventID()); ok {
+				events = append(events, event)
+				releasesByEventID[event.ID] = chunk
+			}
+		}
+	}
+	return events, releasesByEventID
 }
 
 func (a App) auditFailedPreparedRelease(st *store.FileStore, actor string, release preparedSecretRelease, reason string) {

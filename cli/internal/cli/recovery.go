@@ -191,7 +191,8 @@ func (a App) rewrapWorkspace(st *store.FileStore, accessToken string, target rem
 		return rewrapStats{}, err
 	}
 	stats := rewrapStats{}
-	entries := make([]remoteWrappedKeyBatchEntry, 0)
+	atomicRewraps := make([]pushRewrapCandidate, 0)
+	localRepairEntries := make([]remoteWrappedKeyBatchEntry, 0)
 	for _, secret := range secrets {
 		if secret.Status != "active" {
 			continue
@@ -234,34 +235,56 @@ func (a App) rewrapWorkspace(st *store.FileStore, accessToken string, target rem
 		if len(missing) == 0 {
 			continue
 		}
-		entries = append(entries, remoteWrappedKeyBatchEntry{SecretID: secret.ID, WrappedKeys: missing, LocalRepair: true})
+		if remoteSecretHasRecipient(secret, target.CurrentDeviceID) || (remoteAvailable && remoteSecretHasRecipient(encrypted, target.CurrentDeviceID)) {
+			atomicRewraps = append(atomicRewraps, pushRewrapCandidate{SecretID: secret.ID, Missing: missing})
+		} else {
+			localRepairEntries = append(localRepairEntries, remoteWrappedKeyBatchEntry{SecretID: secret.ID, WrappedKeys: missing, LocalRepair: true})
+		}
 	}
-	if len(entries) == 0 {
+	if len(atomicRewraps)+len(localRepairEntries) == 0 {
 		return stats, nil
 	}
-	batchWritesSupported := true
-	for start := 0; start < len(entries); start += 100 {
-		end := start + 100
-		if end > len(entries) {
-			end = len(entries)
-		}
-		supported, err := addRemoteWrappedKeysBatch(st, st.State.ControlPlane.Origin, target.ID, accessToken, entries[start:end])
+	if len(atomicRewraps) > 0 {
+		supported, err := commitRemoteRewrapBatch(st, st.State.ControlPlane.Origin, target.ID, accessToken, atomicRewraps)
 		if err != nil {
 			return rewrapStats{}, err
 		}
 		if !supported {
-			batchWritesSupported = false
-			break
+			for _, candidate := range atomicRewraps {
+				localRepairEntries = append(localRepairEntries, remoteWrappedKeyBatchEntry{SecretID: candidate.SecretID, WrappedKeys: candidate.Missing, LocalRepair: true})
+			}
+			atomicRewraps = nil
 		}
 	}
-	if !batchWritesSupported {
-		for _, entry := range entries {
-			if err := addRemoteWrappedKeys(st, st.State.ControlPlane.Origin, target.ID, entry.SecretID, accessToken, entry.WrappedKeys, entry.LocalRepair); err != nil {
+	if len(localRepairEntries) > 0 {
+		batchWritesSupported := true
+		for start := 0; start < len(localRepairEntries); start += 100 {
+			end := start + 100
+			if end > len(localRepairEntries) {
+				end = len(localRepairEntries)
+			}
+			supported, err := addRemoteWrappedKeysBatch(st, st.State.ControlPlane.Origin, target.ID, accessToken, localRepairEntries[start:end])
+			if err != nil {
 				return rewrapStats{}, err
+			}
+			if !supported {
+				batchWritesSupported = false
+				break
+			}
+		}
+		if !batchWritesSupported {
+			for _, entry := range localRepairEntries {
+				if err := addRemoteWrappedKeys(st, st.State.ControlPlane.Origin, target.ID, entry.SecretID, accessToken, entry.WrappedKeys, entry.LocalRepair); err != nil {
+					return rewrapStats{}, err
+				}
 			}
 		}
 	}
-	for _, entry := range entries {
+	for _, candidate := range atomicRewraps {
+		stats.Updated++
+		stats.Added += len(candidate.Missing)
+	}
+	for _, entry := range localRepairEntries {
 		stats.Updated++
 		stats.Added += len(entry.WrappedKeys)
 	}

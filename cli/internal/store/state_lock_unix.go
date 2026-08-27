@@ -15,6 +15,14 @@ type stateFileLock struct {
 }
 
 func acquireStateFileLock(statePath string) (*stateFileLock, error) {
+	return acquireStateFileLockMode(statePath, unix.LOCK_EX)
+}
+
+func acquireStateFileReadLock(statePath string) (*stateFileLock, error) {
+	return acquireStateFileLockMode(statePath, unix.LOCK_SH)
+}
+
+func acquireStateFileLockMode(statePath string, mode int) (*stateFileLock, error) {
 	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
 		return nil, fmt.Errorf("create local state directory: %w", err)
 	}
@@ -22,7 +30,7 @@ func acquireStateFileLock(statePath string) (*stateFileLock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open local state lock: %w", err)
 	}
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
+	if err := unix.Flock(int(file.Fd()), mode); err != nil {
 		_ = file.Close()
 		return nil, fmt.Errorf("lock local state: %w", err)
 	}

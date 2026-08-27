@@ -83,9 +83,6 @@ func (a App) env(st *store.FileStore, args []string) int {
 	for name, value := range envAdds {
 		env = append(env, name+"="+value)
 	}
-	if err := st.Save(); err != nil {
-		return a.fail(err)
-	}
 	return a.execChild(commandArgs[0], commandArgs[1:], env)
 }
 
@@ -229,9 +226,6 @@ func (a App) mount(st *store.FileStore, args []string) int {
 	env := os.Environ()
 	if !hasExplicitDest || mountDir != "" {
 		env = append(env, "ASIRI_SECRETS_DIR="+mountDir)
-	}
-	if err := st.Save(); err != nil {
-		return a.fail(err)
 	}
 	return a.execChild(commandArgs[0], commandArgs[1:], env)
 }

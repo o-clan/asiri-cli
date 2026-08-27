@@ -249,11 +249,11 @@ func TestRawReadDoesNotPrintSecretWhenAuditSaveFails(t *testing.T) {
 			t.Fatalf("%v failed: %s", step, errb.String())
 		}
 	}
-	statePath := filepath.Join(tmp, "local-state.json")
-	if err := os.Chmod(statePath, 0o400); err != nil {
+	journalPath := filepath.Join(tmp, "local-state.json.audit-journal")
+	if err := os.WriteFile(journalPath, nil, 0o400); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(statePath, 0o600) })
+	t.Cleanup(func() { _ = os.Chmod(journalPath, 0o600) })
 	out.Reset()
 	errb.Reset()
 	if code := app.Run([]string{"get", "--workspace", "oclan-co", "local/asiri/API_KEY"}); code == 0 {

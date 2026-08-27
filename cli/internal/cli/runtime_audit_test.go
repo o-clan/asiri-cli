@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -174,7 +175,7 @@ func TestRuntimeAuditSyncFailureDoesNotBlockLocalUse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	auditAttempts := 0
+	var auditAttempts atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/auth/session/refresh":
@@ -189,7 +190,7 @@ func TestRuntimeAuditSyncFailureDoesNotBlockLocalUse(t *testing.T) {
 				"refreshExpiresAt": time.Now().UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339),
 			})
 		case "/v1/audit/batch":
-			auditAttempts++
+			auditAttempts.Add(1)
 			time.Sleep(150 * time.Millisecond)
 			http.Error(w, "offline", http.StatusServiceUnavailable)
 		default:
@@ -235,7 +236,7 @@ func TestRuntimeAuditSyncFailureDoesNotBlockLocalUse(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("runtime command marker missing: %v", err)
 	}
-	if auditAttempts == 0 {
+	if auditAttempts.Load() == 0 {
 		t.Fatalf("expected an audit upload attempt")
 	}
 	st, err = store.LoadDefault()
@@ -356,6 +357,50 @@ func TestRuntimeAuditBestEffortSyncIsolatesWorkspaceFailures(t *testing.T) {
 	}
 	if acksByWorkspace["org_current"] != 1 || acksByWorkspace["org_old"] != 1 {
 		t.Fatalf("expected isolated workspace uploads, got %#v", acksByWorkspace)
+	}
+}
+
+func TestRuntimeAuditAppendRetriesConcurrentStateChange(t *testing.T) {
+	home := t.TempDir()
+	oldHome := os.Getenv("ASIRI_HOME")
+	t.Cleanup(func() { _ = os.Setenv("ASIRI_HOME", oldHome) })
+	if err := os.Setenv("ASIRI_HOME", home); err != nil {
+		t.Fatal(err)
+	}
+	app := New(bytes.NewBuffer(nil), bytes.NewBuffer(nil))
+	if code := app.Run([]string{"init", "--device", "concurrency", "--workspace", "qa"}); code != 0 {
+		t.Fatalf("init failed with code %d", code)
+	}
+	current, err := store.LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale, err := store.LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Audit("usr_current", "secret_read", "allowed", "qa/app", "hash_current", "concurrent writer", nil)
+	currentID := current.LatestAuditEventID()
+	if err := current.SaveWithAuditLedger(); err != nil {
+		t.Fatal(err)
+	}
+	stale.Audit("usr_stale", "secret_read", "allowed", "qa/app", "hash_stale", "retry writer", nil)
+	staleEvent, ok := stale.AuditEventByID(stale.LatestAuditEventID())
+	if !ok {
+		t.Fatal("stale audit event missing")
+	}
+	if err := app.saveRuntimeAuditAppendWithRetry(stale, staleEvent); err != nil {
+		t.Fatalf("concurrent audit append was not retried: %v", err)
+	}
+	reloaded, err := store.LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloaded.AuditEventByID(currentID); !ok {
+		t.Fatal("retry overwrote the concurrent writer")
+	}
+	if _, ok := reloaded.AuditEventByID(staleEvent.ID); !ok {
+		t.Fatal("retry did not preserve the stale writer audit event")
 	}
 }
 
@@ -654,6 +699,43 @@ func TestStrictEnvelopeAuditAckRequiresCompleteBatchBeforeRuntimeRelease(t *test
 	}
 }
 
+func TestPreparedReleaseAuditGroupsExactHashesInBoundedChunks(t *testing.T) {
+	st := &store.FileStore{}
+	releases := make([]preparedSecretRelease, 0, 120)
+	expected := map[string]bool{}
+	for index := 0; index < 120; index++ {
+		hash := fmt.Sprintf("%064x", index+1)
+		expected[hash] = true
+		releases = append(releases, preparedSecretRelease{
+			Secret:      asiri.Secret{Scope: "qa/app", NameHash: hash},
+			Metadata:    map[string]string{"runtimeLabel": "bulk-agent", "runtimeLabelType": "agent", "workspaceId": "org_qa"},
+			AuditAction: "secret_env_exported",
+			AuditReason: "inject materialization",
+		})
+	}
+	events, grouped := appendPreparedReleaseAuditGroups(st, "usr_agent", releases)
+	if len(events) != 3 || len(grouped) != 3 {
+		t.Fatalf("120 secret releases should produce three bounded events: events=%d groups=%d", len(events), len(grouped))
+	}
+	seen := map[string]bool{}
+	for _, event := range events {
+		if event.SecretNameHash != "" || event.Metadata["secretCount"] == "" || event.Metadata["auditGroupParts"] != "3" {
+			t.Fatalf("unexpected grouped audit shape: %#v", event)
+		}
+		for _, hash := range strings.Split(event.Metadata["secretNameHashes"], ",") {
+			seen[hash] = true
+		}
+	}
+	if len(seen) != len(expected) {
+		t.Fatalf("grouped audit retained %d exact hashes, want %d", len(seen), len(expected))
+	}
+	for hash := range expected {
+		if !seen[hash] {
+			t.Fatalf("grouped audit omitted hash %s", hash)
+		}
+	}
+}
+
 func TestStrictEnvelopeAuditAckFailureDoesNotAuditBufferedPeers(t *testing.T) {
 	tmp := t.TempDir()
 	oldHome := os.Getenv("ASIRI_HOME")
@@ -917,7 +999,7 @@ func TestPendingRuntimeAuditEventsStayInOriginalWorkspace(t *testing.T) {
 	}
 }
 
-func TestPendingRuntimeAuditEventsIncludeBrokerLifecycle(t *testing.T) {
+func TestPendingRuntimeAuditEventsIgnoreBrokerLifecycle(t *testing.T) {
 	createdAt := time.Now().UTC()
 	st := &store.FileStore{State: asiri.State{
 		ControlPlane: &asiri.ControlPlaneLink{
@@ -950,15 +1032,88 @@ func TestPendingRuntimeAuditEventsIncludeBrokerLifecycle(t *testing.T) {
 	}
 
 	ids, events := pendingRuntimeAuditEvents(st)
-	if len(ids) != 2 || len(events) != 2 {
-		t.Fatalf("expected broker lifecycle audit events to upload: ids=%#v events=%#v", ids, events)
+	if len(ids) != 0 || len(events) != 0 {
+		t.Fatalf("broker lifecycle diagnostics should not enter durable audit upload: ids=%#v events=%#v", ids, events)
 	}
-	if events[0].Action != "broker_started" || events[1].Action != "broker_stopped" {
-		t.Fatalf("unexpected broker lifecycle actions: %#v", events)
+}
+
+func TestRuntimeAuditBacklogIsOldestFirstAndChunkedToServerLimit(t *testing.T) {
+	createdAt := time.Now().UTC()
+	st := &store.FileStore{State: asiri.State{ControlPlane: &asiri.ControlPlaneLink{}, Audit: []asiri.AuditEvent{
+		{ID: "aud_new", Action: "secret_read", Result: "allowed", Metadata: map[string]string{"runtimeLabel": "codex", "workspaceId": "org_runtime"}, CreatedAt: createdAt},
+		{ID: "aud_middle", Action: "secret_read", Result: "allowed", Metadata: map[string]string{"runtimeLabel": "codex", "workspaceId": "org_runtime"}, CreatedAt: createdAt.Add(-time.Second)},
+		{ID: "aud_old", Action: "secret_read", Result: "allowed", Metadata: map[string]string{"runtimeLabel": "codex", "workspaceId": "org_runtime"}, CreatedAt: createdAt.Add(-2 * time.Second)},
+	}}}
+	ids, _ := pendingRuntimeAuditEventsBounded(st, 2)
+	if len(ids) != 2 || ids[0] != "aud_old" || ids[1] != "aud_middle" {
+		t.Fatalf("bounded backlog should drain oldest first, got %#v", ids)
 	}
-	for _, event := range events {
-		if event.OrgID != "org_runtime" || event.Metadata["workspaceId"] != "org_runtime" || event.Metadata["workspaceSlug"] != "qa" {
-			t.Fatalf("broker lifecycle event missing workspace attribution: %#v", event)
+
+	events := make([]runtimeAuditUploadEvent, runtimeAuditBatchMaxEvents*2+5)
+	for index := range events {
+		events[index] = runtimeAuditUploadEvent{OrgID: "org_runtime", LocalAuditID: fmt.Sprintf("aud_%d", index)}
+	}
+	batches := runtimeAuditBatchesByWorkspace(events)
+	if len(batches) != 3 {
+		t.Fatalf("audit batch count=%d, want 3", len(batches))
+	}
+	if len(batches[0]) != runtimeAuditBatchMaxEvents || len(batches[1]) != runtimeAuditBatchMaxEvents || len(batches[2]) != 5 {
+		t.Fatalf("audit batches exceeded the server limit: %#v", []int{len(batches[0]), len(batches[1]), len(batches[2])})
+	}
+}
+
+func TestBrokerAuditSyncCombinesConcurrentSnapshots(t *testing.T) {
+	createdAt := time.Now().UTC()
+	snapshots := make([]*store.FileStore, 0, 32)
+	for index := 0; index < 32; index++ {
+		event := asiri.AuditEvent{
+			ID:        fmt.Sprintf("aud_%02d", index),
+			Action:    "secret_brokered",
+			Result:    "allowed",
+			Metadata:  map[string]string{"runtimeLabel": "codex", "workspaceId": "org_runtime"},
+			CreatedAt: createdAt.Add(time.Duration(index) * time.Millisecond),
 		}
+		snapshots = append(snapshots, (&store.FileStore{State: asiri.State{
+			ControlPlane: &asiri.ControlPlaneLink{WorkspaceID: "org_runtime"},
+			Audit:        []asiri.AuditEvent{event},
+		}}).RuntimeAuditSyncSnapshot())
+	}
+
+	merged := mergeRuntimeAuditSyncSnapshots(snapshots)
+	ids, events := pendingRuntimeAuditEventsBounded(merged, runtimeAuditBestEffortMaxEvents)
+	if len(ids) != 32 || len(events) != 32 {
+		t.Fatalf("merged audit count=(%d,%d), want 32", len(ids), len(events))
+	}
+	if ids[0] != "aud_00" || ids[len(ids)-1] != "aud_31" {
+		t.Fatalf("merged batch should upload oldest first, got first=%q last=%q", ids[0], ids[len(ids)-1])
+	}
+	if len(runtimeAuditBatchesByWorkspace(events)) != 1 {
+		t.Fatalf("32 concurrent broker events should fit one control-plane request")
+	}
+}
+
+func TestBrokerAuditSyncWorkerCoalescesOneBurst(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	batchSizes := make(chan int, 2)
+	requestSync, wait := startRuntimeAuditSyncWorkerWith(ctx, func(st *store.FileStore) {
+		batchSizes <- len(st.State.Audit)
+	})
+	for index := 0; index < 32; index++ {
+		requestSync(&store.FileStore{State: asiri.State{Audit: []asiri.AuditEvent{{ID: fmt.Sprintf("aud_%02d", index)}}}})
+	}
+	select {
+	case size := <-batchSizes:
+		if size != 32 {
+			t.Fatalf("coalesced broker audit batch=%d, want 32", size)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for coalesced broker audit batch")
+	}
+	cancel()
+	wait()
+	select {
+	case size := <-batchSizes:
+		t.Fatalf("broker burst made a second batch of %d events", size)
+	default:
 	}
 }

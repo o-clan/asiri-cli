@@ -45,6 +45,7 @@ type ControlPlaneLink struct {
 	RefreshTokenAccount  string    `json:"refreshTokenAccount"`
 	AccessTokenExpiresAt time.Time `json:"accessTokenExpiresAt"`
 	RefreshExpiresAt     time.Time `json:"refreshExpiresAt"`
+	AuditRetentionDays   int       `json:"auditRetentionDays,omitempty"`
 	LinkedAt             time.Time `json:"linkedAt"`
 }
 
@@ -168,6 +169,12 @@ type AuditLedgerHead struct {
 	UpdatedAt      time.Time `json:"updatedAt"`
 }
 
+type AuditRemoteAck struct {
+	EventDigest   string    `json:"eventDigest,omitempty"`
+	RemoteEventID string    `json:"remoteEventId,omitempty"`
+	SyncedAt      time.Time `json:"syncedAt"`
+}
+
 type State struct {
 	Version            int                               `json:"version"`
 	VaultID            string                            `json:"vaultId"`
@@ -186,6 +193,7 @@ type State struct {
 	EnvelopeAuditModes map[string]AuditMode              `json:"envelopeAuditModes,omitempty"`
 	AuditLedger        []AuditLedgerRecord               `json:"auditLedger,omitempty"`
 	AuditLedgerHead    *AuditLedgerHead                  `json:"auditLedgerHead,omitempty"`
+	AuditRemoteAcks    map[string]AuditRemoteAck         `json:"auditRemoteAcks,omitempty"`
 	Audit              []AuditEvent                      `json:"-"`
 	CreatedAt          time.Time                         `json:"createdAt"`
 	UpdatedAt          time.Time                         `json:"updatedAt"`
