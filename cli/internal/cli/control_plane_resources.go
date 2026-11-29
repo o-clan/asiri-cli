@@ -144,9 +144,12 @@ func listRemoteWrappingDevices(st *store.FileStore, origin, orgID, scope, secret
 	return nil, errors.New("authorized wrapping target discovery failed")
 }
 
-func listRemoteWrappingTargets(st *store.FileStore, origin, orgID, accessToken string) (map[string][]remoteDeviceResponse, bool, error) {
+func listRemoteWrappingTargets(st *store.FileStore, origin, orgID, accessToken string, selections ...resolvedEnvelopeSelection) (map[string][]remoteDeviceResponse, bool, error) {
 	var result remoteWrappingTargetsResponse
 	endpoint := fmt.Sprintf("%s/v1/devices/wrapping-targets?orgId=%s", strings.TrimRight(origin, "/"), url.QueryEscape(orgID))
+	if len(selections) > 0 {
+		endpoint = selections[0].appendQuery(endpoint)
+	}
 	status, err := getJSONBearerStatus(st, endpoint, accessToken, &result)
 	if err != nil {
 		return nil, false, fmt.Errorf("authorized wrapping target discovery failed: %w", err)
@@ -191,7 +194,7 @@ func rateLimitRetryDelay(headers http.Header, now time.Time) time.Duration {
 	return time.Minute
 }
 
-func listRemoteSecrets(st *store.FileStore, origin, orgID, accessToken, recoveryRecipientID string, includeInactive bool) ([]remoteSecretRecord, error) {
+func listRemoteSecrets(st *store.FileStore, origin, orgID, accessToken, recoveryRecipientID string, includeInactive bool, selections ...resolvedEnvelopeSelection) ([]remoteSecretRecord, error) {
 	var result remoteSecretsResponse
 	endpoint := fmt.Sprintf("%s/v1/secrets/encrypted?orgId=%s", strings.TrimRight(origin, "/"), url.QueryEscape(orgID))
 	if recoveryRecipientID != "" {
@@ -200,17 +203,23 @@ func listRemoteSecrets(st *store.FileStore, origin, orgID, accessToken, recovery
 	if includeInactive {
 		endpoint += "&includeInactive=1"
 	}
+	if len(selections) > 0 {
+		endpoint = selections[0].appendQuery(endpoint)
+	}
 	if err := getJSONBearer(st, endpoint, accessToken, &result); err != nil {
 		return nil, err
 	}
 	return result.Secrets, nil
 }
 
-func listRemoteSecretMetadata(st *store.FileStore, origin, orgID, accessToken string, includeInactive bool) ([]remoteSecretRecord, int, error) {
+func listRemoteSecretMetadata(st *store.FileStore, origin, orgID, accessToken string, includeInactive bool, selections ...resolvedEnvelopeSelection) ([]remoteSecretRecord, int, error) {
 	var result remoteSecretsResponse
 	endpoint := fmt.Sprintf("%s/v1/secrets?orgId=%s", strings.TrimRight(origin, "/"), url.QueryEscape(orgID))
 	if includeInactive {
 		endpoint += "&includeInactive=1"
+	}
+	if len(selections) > 0 {
+		endpoint = selections[0].appendQuery(endpoint)
 	}
 	status, err := getJSONBearerStatus(st, endpoint, accessToken, &result)
 	if err != nil {
@@ -503,7 +512,7 @@ func encodeRemotePushBatch(request remotePushBatchRequest, maxBytes int) ([]byte
 		return nil, err
 	}
 	if len(encoded) > maxBytes {
-		return nil, fmt.Errorf("atomic push payload is %.1f MiB, above the %.0f MiB limit; push a smaller selection with --scope or --secret", float64(len(encoded))/(1024*1024), float64(maxBytes)/(1024*1024))
+		return nil, fmt.Errorf("atomic push payload is %.1f MiB, above the %.0f MiB limit; push a smaller selection with --envelope or --secret", float64(len(encoded))/(1024*1024), float64(maxBytes)/(1024*1024))
 	}
 	return encoded, nil
 }

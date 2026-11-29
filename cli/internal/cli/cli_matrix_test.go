@@ -41,19 +41,19 @@ func TestCLICommandMatrix(t *testing.T) {
 	if help := expectOK("--help"); !strings.Contains(help, "asiri broker start") || !strings.Contains(help, "pull") || !strings.Contains(help, "  sync") {
 		t.Fatalf("help missing broker command: %s", help)
 	}
-	if pullHelp := expectOK("pull", "--help"); !strings.Contains(pullHelp, "Usage: asiri pull") || strings.Contains(pullHelp, "Usage: asiri sync") {
+	if pullHelp := expectOK("pull", "--help"); !strings.Contains(pullHelp, "Usage: asiri pull") || !strings.Contains(pullHelp, "--envelope") || strings.Contains(pullHelp, "Usage: asiri sync") {
 		t.Fatalf("pull help output mismatch: %s", pullHelp)
 	}
-	if syncHelp := expectOK("sync", "--help"); !strings.Contains(syncHelp, "Usage: asiri sync") || !strings.Contains(syncHelp, "control-plane ledger") {
+	if syncHelp := expectOK("sync", "--help"); !strings.Contains(syncHelp, "Usage: asiri sync") || !strings.Contains(syncHelp, "control-plane ledger") || !strings.Contains(syncHelp, "--dry-run") {
 		t.Fatalf("sync help output mismatch: %s", syncHelp)
 	}
 	for _, check := range []struct {
 		args []string
 		want []string
 	}{
-		{[]string{"push", "--help"}, []string{"--workspace <slug>", "specified workspace"}},
+		{[]string{"push", "--help"}, []string{"--workspace <slug>", "--envelope", "specified workspace"}},
 		{[]string{"rekey", "--help"}, []string{"--workspace <slug>"}},
-		{[]string{"rewrap", "--help"}, []string{"--workspace <slug>"}},
+		{[]string{"rewrap", "--help"}, []string{"--workspace <slug>", "--envelope", "--dry-run"}},
 		{[]string{"recovery", "setup", "--help"}, []string{"--workspace <slug>"}},
 		{[]string{"recovery", "restore", "--help"}, []string{"--workspace <slug>"}},
 		{[]string{"device", "revoke", "--help"}, []string{"--workspace <slug>"}},

@@ -106,11 +106,8 @@ func (a App) rewrap(st *store.FileStore, args []string) int {
 	if err := rejectServiceAccountControlPlaneMutation(st); err != nil {
 		return a.fail(err)
 	}
-	workspaceArg, remaining, err := splitWorkspaceFlag(args, "rewrap", true)
+	options, err := parseRewrapArgs(args)
 	if err != nil {
-		return a.fail(err)
-	}
-	if err := rejectUnknownArgs(remaining); err != nil {
 		return a.fail(err)
 	}
 	var accessToken string
@@ -125,20 +122,36 @@ func (a App) rewrap(st *store.FileStore, args []string) int {
 	var target remoteWorkspaceResponse
 	err = a.withProgress("Resolving workspace", func() error {
 		var targetErr error
-		target, accessToken, targetErr = a.remoteWorkspaceTarget(st, accessToken, workspaceArg)
+		target, accessToken, targetErr = a.remoteWorkspaceTarget(st, accessToken, options.Workspace)
 		return targetErr
 	})
 	if err != nil {
 		return a.fail(err)
 	}
+	selection, err := resolveEnvelopeSelection(st, target.Slug, "rewrap", options.envelopeSelection)
+	if err != nil {
+		return a.fail(err)
+	}
 	var stats rewrapStats
-	err = a.withProgress("Wrapping keys for trusted devices", func() error {
+	progress := "Wrapping keys for trusted devices"
+	if options.DryRun {
+		progress = "Planning key wraps for trusted devices"
+	}
+	err = a.withProgress(progress, func() error {
 		var rewrapErr error
-		stats, rewrapErr = a.rewrapWorkspace(st, accessToken, target)
+		stats, rewrapErr = a.rewrapWorkspace(st, accessToken, target, selection, options.DryRun)
 		return rewrapErr
 	})
 	if err != nil {
 		return a.fail(err)
+	}
+	if options.DryRun {
+		if stats.Added == 0 {
+			fmt.Fprintln(a.Out, "Would rewrap 0 trusted-device keys")
+			return 0
+		}
+		fmt.Fprintf(a.Out, "Would rewrap %d trusted-device key(s) across %d secret version(s) in workspace %s\n", stats.Added, stats.Updated, target.Slug)
+		return 0
 	}
 	st.Audit(st.State.UserID, "control_plane_rewrap", "allowed", "", "", "wrapped local data keys to trusted remote devices", map[string]string{"secrets": fmt.Sprintf("%d", stats.Updated), "wrappedKeys": fmt.Sprintf("%d", stats.Added), "workspace": target.Slug})
 	if err := st.Save(); err != nil {
@@ -162,23 +175,57 @@ type rewrapStats struct {
 	SkippedUnavailable int
 }
 
-func (a App) rewrapWorkspace(st *store.FileStore, accessToken string, target remoteWorkspaceResponse) (rewrapStats, error) {
-	metadataSecrets, status, err := listRemoteSecretMetadata(st, st.State.ControlPlane.Origin, target.ID, accessToken, false)
+type rewrapOptions struct {
+	Workspace string
+	DryRun    bool
+	envelopeSelection
+}
+
+func parseRewrapArgs(args []string) (rewrapOptions, error) {
+	workspace, remaining, err := splitWorkspaceFlag(args, "rewrap", true)
+	if err != nil {
+		return rewrapOptions{}, err
+	}
+	options := rewrapOptions{Workspace: workspace}
+	for i := 0; i < len(remaining); i++ {
+		switch remaining[i] {
+		case "--dry-run":
+			options.DryRun = true
+		case "--envelope":
+			i, err = appendEnvelopeArg(&options.envelopeSelection, remaining, i, "rewrap", "--envelope")
+			if err != nil {
+				return rewrapOptions{}, err
+			}
+		case "--include-descendants":
+			options.IncludeDescendants = true
+		default:
+			return rewrapOptions{}, fmt.Errorf("unknown option %q", remaining[i])
+		}
+	}
+	if err := options.envelopeSelection.validate("rewrap"); err != nil {
+		return rewrapOptions{}, err
+	}
+	return options, nil
+}
+
+func (a App) rewrapWorkspace(st *store.FileStore, accessToken string, target remoteWorkspaceResponse, selection resolvedEnvelopeSelection, dryRun bool) (rewrapStats, error) {
+	metadataSecrets, status, err := listRemoteSecretMetadata(st, st.State.ControlPlane.Origin, target.ID, accessToken, false, selection)
 	if err != nil {
 		return rewrapStats{}, err
 	}
-	secrets := metadataSecrets
+	secrets := filterRemoteSecretRecords(metadataSecrets, selection)
 	encryptedByVersion := map[string]remoteSecretRecord{}
 	if status == http.StatusNotFound {
-		secrets, err = listRemoteSecrets(st, st.State.ControlPlane.Origin, target.ID, accessToken, "", false)
+		secrets, err = listRemoteSecrets(st, st.State.ControlPlane.Origin, target.ID, accessToken, "", false, selection)
 		if err != nil {
 			return rewrapStats{}, err
 		}
+		secrets = filterRemoteSecretRecords(secrets, selection)
 		for _, secret := range secrets {
 			encryptedByVersion[pushVersionKey(secret.Scope, secret.Name, secret.Version)] = secret
 		}
 	} else {
-		encryptedSecrets, err := listRemoteSecrets(st, st.State.ControlPlane.Origin, target.ID, accessToken, "", false)
+		encryptedSecrets, err := listRemoteSecrets(st, st.State.ControlPlane.Origin, target.ID, accessToken, "", false, selection)
 		if err != nil {
 			return rewrapStats{}, err
 		}
@@ -186,7 +233,7 @@ func (a App) rewrapWorkspace(st *store.FileStore, accessToken string, target rem
 			encryptedByVersion[pushVersionKey(secret.Scope, secret.Name, secret.Version)] = secret
 		}
 	}
-	wrappingTargets, batchTargetsSupported, err := listRemoteWrappingTargets(st, st.State.ControlPlane.Origin, target.ID, accessToken)
+	wrappingTargets, batchTargetsSupported, err := listRemoteWrappingTargets(st, st.State.ControlPlane.Origin, target.ID, accessToken, selection)
 	if err != nil {
 		return rewrapStats{}, err
 	}
@@ -242,6 +289,17 @@ func (a App) rewrapWorkspace(st *store.FileStore, accessToken string, target rem
 		}
 	}
 	if len(atomicRewraps)+len(localRepairEntries) == 0 {
+		return stats, nil
+	}
+	if dryRun {
+		for _, candidate := range atomicRewraps {
+			stats.Updated++
+			stats.Added += len(candidate.Missing)
+		}
+		for _, entry := range localRepairEntries {
+			stats.Updated++
+			stats.Added += len(entry.WrappedKeys)
+		}
 		return stats, nil
 	}
 	if len(atomicRewraps) > 0 {

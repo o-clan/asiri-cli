@@ -206,7 +206,7 @@ func (a App) trustDeviceInWorkspace(st *store.FileStore, origin, accessToken, wo
 	var stats rewrapStats
 	err = a.withProgress("Wrapping existing secrets for this device", func() error {
 		var rewrapErr error
-		stats, rewrapErr = a.rewrapWorkspace(st, accessToken, target)
+		stats, rewrapErr = a.rewrapWorkspace(st, accessToken, target, resolvedEnvelopeSelection{}, false)
 		return rewrapErr
 	})
 	if err != nil {

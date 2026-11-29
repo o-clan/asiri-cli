@@ -174,7 +174,13 @@ asiri member access grant --workspace <workspace> --member <email-or-user-id> --
 asiri member access grant --workspace <workspace> --member <email-or-user-id> --envelope <scope> --include-descendants
 ```
 
-Run the printed `asiri rewrap --workspace <workspace>` next step from a trusted device that can already decrypt the permitted secrets. Granting access never rewraps automatically.
+Run the printed rewrap next step from a trusted device that can already decrypt the permitted secrets. Prefer the granted envelope when it is known:
+
+```sh
+asiri rewrap --workspace <workspace> --envelope <scope>
+```
+
+Add `--include-descendants` only when the grant covers child envelopes. Granting access never rewraps automatically.
 
 Revoke by the stable grant ID returned by `member access list`:
 
@@ -190,12 +196,14 @@ Use pull when a trusted device needs encrypted remote records locally:
 
 ```sh
 asiri pull --workspace <workspace>
+asiri pull --workspace <workspace> --envelope <scope>
 ```
 
 Use push when local encrypted records should be tracked in the hosted workspace:
 
 ```sh
 asiri push --workspace <workspace>
+asiri push --workspace <workspace> --envelope <scope>
 ```
 
 Use sync when a trusted device should reconcile fully against the control-plane
@@ -205,6 +213,7 @@ human and service-account sessions reconcile receive-only:
 
 ```sh
 asiri sync --workspace <workspace>
+asiri sync --workspace <workspace> --envelope <scope>
 ```
 
 If push reports that the deletion ledger blocks one or more named secret paths,
@@ -215,7 +224,15 @@ Use rewrap only when the user explicitly wants trusted devices or recovery recip
 
 ```sh
 asiri rewrap --workspace <workspace>
+asiri rewrap --workspace <workspace> --envelope <scope> --dry-run
 ```
+
+Envelope selectors are repeatable and cover direct secrets by default. Add
+`--include-descendants` explicitly for child envelopes. `--scope` remains a
+compatibility alias for push. Scoped pull and sync must retrieve and reconcile
+matching deletion tombstones before a selected local version can be published;
+never bypass that ordering. A scoped sync response must confirm the exact
+envelope selection before local state is changed.
 
 ## Service Accounts, CI, And Servers
 
@@ -245,6 +262,7 @@ Pull and injection still require the allowed secrets to be wrapped to the curren
 
 ```sh
 asiri pull --workspace <workspace>
+asiri pull --workspace <workspace> --envelope <scope>
 asiri env --workspace <workspace> <scope/SECRET_NAME> -- <command> <args>
 ```
 
@@ -252,6 +270,7 @@ If pull reports that an allowed secret is not wrapped to this trusted device, as
 
 ```sh
 asiri rewrap --workspace <workspace>
+asiri rewrap --workspace <workspace> --envelope <scope>
 ```
 
 Do not try to recover by storing decryption material in CI secrets unless the user explicitly chooses that operational tradeoff.

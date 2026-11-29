@@ -14,14 +14,14 @@ import (
 )
 
 func (a App) push(st *store.FileStore, args []string) int {
-	return a.pushWithMode(st, args, false)
+	return a.pushWithMode(st, args, false, st)
 }
 
 func (a App) pushForSync(st *store.FileStore, args []string) int {
-	return a.pushWithMode(st, args, true)
+	return a.pushWithMode(st, args, true, st)
 }
 
-func (a App) pushWithMode(st *store.FileStore, args []string, reconcile bool) int {
+func (a App) pushWithMode(st *store.FileStore, args []string, reconcile bool, ledger *store.FileStore) int {
 	if err := st.RequireInitialized(); err != nil {
 		return a.fail(err)
 	}
@@ -78,7 +78,7 @@ func (a App) pushWithMode(st *store.FileStore, args []string, reconcile bool) in
 	if err != nil {
 		return a.fail(err)
 	}
-	refs := st.ActiveSecretRefs()
+	refs := ledger.ActiveSecretRefs()
 	if len(refs) == 0 {
 		fmt.Fprintln(a.Out, "No local active secrets to push")
 		return 0
@@ -91,6 +91,9 @@ func (a App) pushWithMode(st *store.FileStore, args []string, reconcile bool) in
 		if reconcile {
 			fmt.Fprintf(a.Out, "No local active secrets to publish for workspace %s\n", target.Slug)
 			return 0
+		}
+		if pushOptions.HasTargets() {
+			return a.fail(errors.New("no local active secrets matched push target"))
 		}
 		return a.fail(fmt.Errorf("no local active secrets under workspace %s; local prefixes are %s", target.Slug, strings.Join(localSecretWorkspacePrefixes(refs), ", ")))
 	}
@@ -180,7 +183,7 @@ func (a App) pushWithMode(st *store.FileStore, args []string, reconcile bool) in
 		return a.fail(err)
 	}
 	remoteSecrets := mergeRemoteSecretRecords(plan.EncryptedSecrets, plan.Secrets)
-	reconciled, err := reconcilePushVersionsWithTombstones(versions, remoteSecrets, plan.Tombstones, st.State.SecretTombstones, target.ID)
+	reconciled, err := reconcilePushVersionsWithTombstones(versions, remoteSecrets, plan.Tombstones, ledger.State.SecretTombstones, target.ID)
 	if pushOptions.DryRun {
 		printPushDryRun(a.Out, target.Slug, reconciled)
 		if err != nil {
@@ -316,11 +319,12 @@ func (a App) prepareLocalWorkspacePush(st *store.FileStore, options pushOptions,
 }
 
 type pushOptions struct {
-	Workspace string
-	Scopes    []string
-	Secrets   []string
-	Version   int
-	DryRun    bool
+	Workspace          string
+	Scopes             []string
+	Secrets            []string
+	Version            int
+	DryRun             bool
+	IncludeDescendants bool
 }
 
 func (o pushOptions) HasTargets() bool {
@@ -346,6 +350,14 @@ func parsePushArgs(args []string) (pushOptions, error) {
 			}
 			options.Scopes = append(options.Scopes, remaining[i+1])
 			i++
+		case "--envelope":
+			if i+1 >= len(remaining) || strings.HasPrefix(remaining[i+1], "-") {
+				return pushOptions{}, errors.New("push --envelope requires an envelope")
+			}
+			options.Scopes = append(options.Scopes, remaining[i+1])
+			i++
+		case "--include-descendants":
+			options.IncludeDescendants = true
 		case "--secret":
 			if i+1 >= len(remaining) || strings.HasPrefix(remaining[i+1], "-") {
 				return pushOptions{}, errors.New("push --secret requires scope/name")
@@ -366,11 +378,14 @@ func parsePushArgs(args []string) (pushOptions, error) {
 			if strings.HasPrefix(arg, "-") {
 				return pushOptions{}, fmt.Errorf("unknown option %q", arg)
 			}
-			return pushOptions{}, fmt.Errorf("unexpected push argument %q; use --scope or --secret", arg)
+			return pushOptions{}, fmt.Errorf("unexpected push argument %q; use --envelope or --secret", arg)
 		}
 	}
 	if options.Version > 0 && (len(options.Secrets) != 1 || len(options.Scopes) != 0) {
-		return pushOptions{}, errors.New("push --version requires exactly one --secret and no --scope")
+		return pushOptions{}, errors.New("push --version requires exactly one --secret and no --envelope or --scope")
+	}
+	if options.IncludeDescendants && len(options.Scopes) == 0 {
+		return pushOptions{}, errors.New("push --include-descendants requires at least one --envelope or --scope")
 	}
 	return options, nil
 }
@@ -385,23 +400,23 @@ func selectPushRefs(st *store.FileStore, refs []store.LocalSecretRef, target rem
 		}
 		return selected, nil
 	}
-	pathTarget := workspacePathTarget{Slug: target.Slug, KnownSlugs: knownWorkspaceSlugs(st)}
 	selected := map[string]store.LocalSecretRef{}
 	addRef := func(ref store.LocalSecretRef) {
 		key := store.SecretKey(ref.Scope, ref.Name)
 		selected[key] = ref
 	}
-	for _, shortScope := range options.Scopes {
-		scope, err := workspacePrefixedScope(pathTarget, shortScope, "push")
-		if err != nil {
-			return nil, err
-		}
+	selection, err := resolveEnvelopeSelection(st, target.Slug, "push", envelopeSelection{Envelopes: options.Scopes, IncludeDescendants: options.IncludeDescendants})
+	if err != nil {
+		return nil, err
+	}
+	if selection.HasTargets() {
 		for _, ref := range refs {
-			if ref.Scope == scope {
+			if selection.matches(ref.Scope) {
 				addRef(ref)
 			}
 		}
 	}
+	pathTarget := workspacePathTarget{Slug: target.Slug, KnownSlugs: knownWorkspaceSlugs(st)}
 	for _, shortSecret := range options.Secrets {
 		fullPath, err := workspacePrefixedPath(pathTarget, shortSecret, "push")
 		if err != nil {
@@ -433,9 +448,6 @@ func selectPushRefs(st *store.FileStore, refs []store.LocalSecretRef, target rem
 		}
 		return left < right
 	})
-	if len(selectedRefs) == 0 {
-		return nil, errors.New("no local active secrets matched push target")
-	}
 	return selectedRefs, nil
 }
 

@@ -53,6 +53,7 @@ func TestTenThousandSecretCommandPerformance(t *testing.T) {
 		}
 		secretCount = parsed
 	}
+	scopedSecretCount := (secretCount + 1) / 2
 
 	serverState := &performanceControlPlane{}
 	server := httptest.NewServer(http.HandlerFunc(serverState.serveHTTP))
@@ -74,6 +75,7 @@ func TestTenThousandSecretCommandPerformance(t *testing.T) {
 		name          string
 		template      string
 		remotePresent bool
+		selectedCount int
 		args          []string
 		verify        func(*testing.T, string, *performanceControlPlane)
 	}{
@@ -112,6 +114,41 @@ func TestTenThousandSecretCommandPerformance(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "scoped-push", template: sourceHome, remotePresent: false, selectedCount: scopedSecretCount,
+			args: []string{"push", "--workspace", performanceWorkspaceSlug, "--envelope", "bulk"},
+			verify: func(t *testing.T, _ string, control *performanceControlPlane) {
+				if atomic.LoadInt64(&control.pushCommits) != 1 || atomic.LoadInt64(&control.pushedSecrets) != int64(scopedSecretCount) {
+					t.Fatalf("scoped push did not commit one %d-secret batch: commits=%d secrets=%d", scopedSecretCount, control.pushCommits, control.pushedSecrets)
+				}
+			},
+		},
+		{
+			name: "scoped-rewrap", template: sourceHome, remotePresent: true, selectedCount: scopedSecretCount,
+			args: []string{"rewrap", "--workspace", performanceWorkspaceSlug, "--envelope", "bulk"},
+			verify: func(t *testing.T, _ string, control *performanceControlPlane) {
+				if atomic.LoadInt64(&control.rewrappedSecrets) != int64(scopedSecretCount) {
+					t.Fatalf("scoped rewrap covered %d secrets, want %d", control.rewrappedSecrets, scopedSecretCount)
+				}
+			},
+		},
+		{
+			name: "scoped-pull", template: emptyHome, remotePresent: true, selectedCount: scopedSecretCount,
+			args: []string{"pull", "--workspace", performanceWorkspaceSlug, "--envelope", "bulk"},
+			verify: func(t *testing.T, home string, _ *performanceControlPlane) {
+				assertPerformanceSecretCount(t, home, scopedSecretCount)
+			},
+		},
+		{
+			name: "scoped-sync", template: emptyHome, remotePresent: true, selectedCount: scopedSecretCount,
+			args: []string{"sync", "--workspace", performanceWorkspaceSlug, "--envelope", "bulk"},
+			verify: func(t *testing.T, home string, control *performanceControlPlane) {
+				assertPerformanceSecretCount(t, home, scopedSecretCount)
+				if atomic.LoadInt64(&control.pushPlans) != 1 {
+					t.Fatalf("scoped sync did not complete its publish reconciliation: push plans=%d", control.pushPlans)
+				}
+			},
+		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			home := filepath.Join(root, "run-"+testCase.name)
@@ -123,17 +160,21 @@ func TestTenThousandSecretCommandPerformance(t *testing.T) {
 			code := New(io.Discard, io.Discard).Run(testCase.args)
 			elapsed := time.Since(started)
 			results[testCase.name] = elapsed
-			t.Logf("%s %d secrets: %s", testCase.name, secretCount, elapsed.Round(time.Millisecond))
+			selectedCount := testCase.selectedCount
+			if selectedCount == 0 {
+				selectedCount = secretCount
+			}
+			t.Logf("%s %d secrets: %s", testCase.name, selectedCount, elapsed.Round(time.Millisecond))
 			if code != 0 {
 				t.Fatalf("%s exited with code %d", testCase.name, code)
 			}
 			testCase.verify(t, home, serverState)
 			if elapsed > threshold {
-				t.Errorf("%s took %s for %d secrets; target is <= %s", testCase.name, elapsed.Round(time.Millisecond), secretCount, threshold)
+				t.Errorf("%s took %s for %d secrets; target is <= %s", testCase.name, elapsed.Round(time.Millisecond), selectedCount, threshold)
 			}
 		})
 	}
-	for _, command := range []string{"rewrap", "sync", "push", "pull"} {
+	for _, command := range []string{"rewrap", "sync", "push", "pull", "scoped-rewrap", "scoped-sync", "scoped-push", "scoped-pull"} {
 		if _, ok := results[command]; !ok {
 			t.Fatalf("missing %s benchmark result", command)
 		}
@@ -659,10 +700,15 @@ func (p *performanceControlPlane) serveHTTP(w http.ResponseWriter, r *http.Reque
 			CurrentDeviceTrusted: &trusted, CurrentDeviceStatus: "trusted", CurrentDeviceID: performanceRemoteDevice,
 		}}})
 	case "/v1/sync":
-		writePerformanceJSON(w, syncBundleResponse{
+		bundle := syncBundleResponse{
 			OrgID: performanceWorkspaceID, DeviceID: performanceRemoteDevice, IssuedAt: time.Now().UTC().Format(time.RFC3339),
 			EncryptedSecrets: p.versions, Tombstones: []asiri.SecretTombstone{}, Policies: []syncPolicyResponse{}, Scopes: []syncScopeResponse{},
-		})
+		}
+		if selection := performanceEnvelopeSelection(r); selection.HasTargets() {
+			bundle.Selection = &selection
+			bundle.EncryptedSecrets = filterPerformanceVersions(bundle.EncryptedSecrets, selection)
+		}
+		writePerformanceJSON(w, bundle)
 	case "/v1/sync/push-plan":
 		atomic.AddInt64(&p.pushPlans, 1)
 		response := remotePushPlanResponse{
@@ -693,12 +739,16 @@ func (p *performanceControlPlane) serveHTTP(w http.ResponseWriter, r *http.Reque
 		}
 		writePerformanceJSON(w, map[string]any{"saved": []any{}, "rewrapped": []any{}})
 	case "/v1/secrets":
-		writePerformanceJSON(w, remoteSecretsResponse{Secrets: p.visibleMetadata()})
+		writePerformanceJSON(w, remoteSecretsResponse{Secrets: filterRemoteSecretRecords(p.visibleMetadata(), performanceEnvelopeSelection(r))})
 	case "/v1/secrets/encrypted":
-		writePerformanceJSON(w, remoteSecretsResponse{Secrets: p.visibleRecords()})
+		writePerformanceJSON(w, remoteSecretsResponse{Secrets: filterRemoteSecretRecords(p.visibleRecords(), performanceEnvelopeSelection(r))})
 	case "/v1/devices/wrapping-targets":
 		result := remoteWrappingTargetsResponse{Targets: make([]remoteWrappingTargetResponse, 0, len(p.records))}
+		selection := performanceEnvelopeSelection(r)
 		for index, record := range p.records {
+			if !selection.matches(record.Scope) {
+				continue
+			}
 			result.Targets = append(result.Targets, remoteWrappingTargetResponse{SecretID: record.ID, Devices: p.targets[index].Devices})
 		}
 		writePerformanceJSON(w, result)
@@ -717,6 +767,26 @@ func (p *performanceControlPlane) serveHTTP(w http.ResponseWriter, r *http.Reque
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func performanceEnvelopeSelection(r *http.Request) resolvedEnvelopeSelection {
+	return resolvedEnvelopeSelection{
+		Envelopes:          append([]string(nil), r.URL.Query()["envelope"]...),
+		IncludeDescendants: r.URL.Query().Get("includeDescendants") == "1",
+	}
+}
+
+func filterPerformanceVersions(versions []store.RemoteSecretVersion, selection resolvedEnvelopeSelection) []store.RemoteSecretVersion {
+	if !selection.HasTargets() {
+		return versions
+	}
+	filtered := make([]store.RemoteSecretVersion, 0, len(versions))
+	for _, version := range versions {
+		if selection.matches(version.Scope) {
+			filtered = append(filtered, version)
+		}
+	}
+	return filtered
 }
 
 func (p *performanceControlPlane) visibleMetadata() []remoteSecretRecord {
@@ -779,6 +849,9 @@ func preparePerformanceFixtures(t *testing.T, origin, sourceHome, emptyHome stri
 	for index := 0; index < count; index++ {
 		name := fmt.Sprintf("SECRET_%05d", index)
 		scope := performanceWorkspaceSlug + "/bulk"
+		if index%2 == 1 {
+			scope = performanceWorkspaceSlug + "/archive"
+		}
 		account := keystore.DataKeyAccount(performanceWorkspaceID, fmt.Sprintf("perf_%05d", index))
 		dataKey := make([]byte, 32)
 		if _, err := rand.Read(dataKey); err != nil {

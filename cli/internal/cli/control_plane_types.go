@@ -263,6 +263,7 @@ type syncBundleResponse struct {
 	Policies           []syncPolicyResponse        `json:"policies"`
 	Scopes             []syncScopeResponse         `json:"scopes"`
 	AuditRetentionDays int                         `json:"auditRetentionDays"`
+	Selection          *resolvedEnvelopeSelection  `json:"selection,omitempty"`
 }
 
 type syncScopeResponse = asiri.ScopeAuditMode

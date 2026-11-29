@@ -50,7 +50,11 @@ func (a App) pullWithMode(st *store.FileStore, args []string, reconcile bool) in
 	if err != nil {
 		return a.fail(err)
 	}
-	imported, remote, _, err := a.pullOneWorkspace(st, accessToken, target, options.Force, reconcile)
+	selection, err := resolveEnvelopeSelection(st, target.Slug, "pull", options.envelopeSelection)
+	if err != nil {
+		return a.fail(err)
+	}
+	imported, remote, _, err := a.pullOneWorkspace(st, accessToken, target, options.Force, reconcile, selection)
 	if err != nil {
 		return a.fail(err)
 	}
@@ -58,26 +62,38 @@ func (a App) pullWithMode(st *store.FileStore, args []string, reconcile bool) in
 	return 0
 }
 
-func (a App) pullOneWorkspace(st *store.FileStore, accessToken string, workspace remoteWorkspaceResponse, force, reconcile bool) (int, int, string, error) {
-	imported, remote, nextToken, _, err := a.pullOneWorkspaceWithBundle(st, accessToken, workspace, force, reconcile)
+func (a App) pullOneWorkspace(st *store.FileStore, accessToken string, workspace remoteWorkspaceResponse, force, reconcile bool, selection resolvedEnvelopeSelection) (int, int, string, error) {
+	imported, remote, nextToken, _, err := a.pullOneWorkspaceWithBundle(st, accessToken, workspace, force, reconcile, selection)
 	return imported, remote, nextToken, err
 }
 
-func (a App) pullOneWorkspaceWithBundle(st *store.FileStore, accessToken string, workspace remoteWorkspaceResponse, force, reconcile bool) (int, int, string, syncBundleResponse, error) {
+func (a App) downloadSyncBundle(st *store.FileStore, accessToken string, workspace remoteWorkspaceResponse, selection resolvedEnvelopeSelection) (syncBundleResponse, error) {
 	if workspace.ID == "" || workspace.Slug == "" || workspace.CurrentDeviceID == "" {
-		return 0, 0, "", syncBundleResponse{}, errors.New("pull requires a trusted target workspace device")
+		return syncBundleResponse{}, errors.New("pull requires a trusted target workspace device")
 	}
 	var bundle syncBundleResponse
 	endpoint := fmt.Sprintf("%s/v1/sync?orgId=%s&deviceId=%s", strings.TrimRight(st.State.ControlPlane.Origin, "/"), url.QueryEscape(workspace.ID), url.QueryEscape(workspace.CurrentDeviceID))
+	endpoint = selection.appendQuery(endpoint)
 	if err := a.withProgress("Downloading encrypted workspace", func() error {
 		return getJSONBearer(st, endpoint, accessToken, &bundle)
 	}); err != nil {
-		return 0, 0, "", bundle, err
+		return bundle, err
 	}
 	if err := validateSyncBundleTarget(bundle, workspace); err != nil {
+		return bundle, err
+	}
+	if err := validateSyncBundleSelection(bundle, selection); err != nil {
+		return bundle, err
+	}
+	return bundle, nil
+}
+
+func (a App) pullOneWorkspaceWithBundle(st *store.FileStore, accessToken string, workspace remoteWorkspaceResponse, force, reconcile bool, selection resolvedEnvelopeSelection) (int, int, string, syncBundleResponse, error) {
+	bundle, err := a.downloadSyncBundle(st, accessToken, workspace, selection)
+	if err != nil {
 		return 0, 0, "", bundle, err
 	}
-	if err := registerPullWorkspace(st, workspace); err != nil {
+	if err := registerPullWorkspace(st, workspace, selection); err != nil {
 		return 0, 0, "", bundle, err
 	}
 	previousSecrets := cloneLocalSecrets(st.State.Secrets)
@@ -93,13 +109,13 @@ func (a App) pullOneWorkspaceWithBundle(st *store.FileStore, accessToken string,
 	tombstoned := 0
 	if err := a.withProgress(fmt.Sprintf("Reconciling %d deletion tombstone(s)", len(bundle.Tombstones)), func() error {
 		var tombstoneErr error
-		tombstoned, tombstoneErr = st.ReconcileRemoteTombstones(workspace.ID, workspace.Slug, bundle.Tombstones)
+		tombstoned, tombstoneErr = st.ReconcileRemoteTombstonesInScopes(workspace.ID, workspace.Slug, bundle.Tombstones, selection.matches)
 		return tombstoneErr
 	}); err != nil {
 		return 0, 0, "", bundle, err
 	}
 	imported := 0
-	err := a.withProgress(fmt.Sprintf("Importing %d encrypted secret version(s)", len(bundle.EncryptedSecrets)), func() error {
+	err = a.withProgress(fmt.Sprintf("Importing %d encrypted secret version(s)", len(bundle.EncryptedSecrets)), func() error {
 		var importErr error
 		imported, importErr = a.importRemoteVersions(st, workspace, bundle.EncryptedSecrets, force, reconcile)
 		return importErr
@@ -121,7 +137,7 @@ func (a App) pullOneWorkspaceWithBundle(st *store.FileStore, accessToken string,
 	}
 	importServiceAccountSyncPolicies(st, bundle.Policies)
 	st.SetEnvelopeAuditModes(bundle.Scopes)
-	if bundle.AuditRetentionDays > 0 {
+	if !selection.HasTargets() && bundle.AuditRetentionDays > 0 {
 		if err := st.SetAuditRetentionDays(bundle.AuditRetentionDays); err != nil {
 			return 0, 0, "", bundle, err
 		}
@@ -170,9 +186,14 @@ func validateSyncBundleTarget(bundle syncBundleResponse, workspace remoteWorkspa
 	return nil
 }
 
-func registerPullWorkspace(st *store.FileStore, workspace remoteWorkspaceResponse) error {
+func registerPullWorkspace(st *store.FileStore, workspace remoteWorkspaceResponse, selection resolvedEnvelopeSelection) error {
 	local, ok := st.LocalWorkspace(workspace.Slug)
 	if ok && local.CanonicalSlug == workspace.Slug && local.RemoteWorkspaceID == "" {
+		for _, secret := range st.State.Secrets {
+			if store.WorkspacePrefix(secret.Scope) == workspace.Slug && !selection.matches(secret.Scope) {
+				return fmt.Errorf("cannot link local workspace %s during a scoped pull because it has secrets outside the requested envelopes", workspace.Slug)
+			}
+		}
 		_, err := st.AdoptRemoteWorkspace(workspace.Slug, workspace.Alias, workspace.Kind, workspace.ID)
 		return err
 	}
@@ -183,6 +204,7 @@ func registerPullWorkspace(st *store.FileStore, workspace remoteWorkspaceRespons
 type pullOptions struct {
 	Force     bool
 	Workspace string
+	envelopeSelection
 }
 
 type pullResult struct {
@@ -198,10 +220,26 @@ func parsePullArgs(args []string) (pullOptions, error) {
 	if err != nil {
 		return pullOptions{}, err
 	}
-	if err := rejectUnknownArgs(remaining, "--force"); err != nil {
+	options := pullOptions{Workspace: workspace}
+	for i := 0; i < len(remaining); i++ {
+		switch remaining[i] {
+		case "--force":
+			options.Force = true
+		case "--envelope":
+			i, err = appendEnvelopeArg(&options.envelopeSelection, remaining, i, "pull", "--envelope")
+			if err != nil {
+				return pullOptions{}, err
+			}
+		case "--include-descendants":
+			options.IncludeDescendants = true
+		default:
+			return pullOptions{}, fmt.Errorf("unknown option %q", remaining[i])
+		}
+	}
+	if err := options.envelopeSelection.validate("pull"); err != nil {
 		return pullOptions{}, err
 	}
-	return pullOptions{Force: hasFlag(remaining, "--force"), Workspace: workspace}, nil
+	return options, nil
 }
 
 func writePullResults(out io.Writer, results []pullResult) {

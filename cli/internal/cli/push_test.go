@@ -362,7 +362,7 @@ func TestPushRejectsOversizedAtomicPayloadBeforeSending(t *testing.T) {
 	if err == nil {
 		t.Fatal("oversized atomic push payload was accepted")
 	}
-	for _, expected := range []string{"atomic push payload", "above", "--scope", "--secret"} {
+	for _, expected := range []string{"atomic push payload", "above", "--envelope", "--secret"} {
 		if !strings.Contains(err.Error(), expected) {
 			t.Fatalf("size error %q does not contain %q", err, expected)
 		}
@@ -900,6 +900,8 @@ func TestPushTargetSelectionSupportsScopesSecretsAndVersions(t *testing.T) {
 	for _, step := range [][]string{
 		{"init", "--device", "qa-laptop", "--workspace", "oclan-co"},
 		{"add", "--workspace", "oclan-co", "local/asiri/API_KEY", "--value-file", testSecretFile(t, "secret_value")},
+		{"add", "--workspace", "oclan-co", "local/asiri/worker/CHILD_KEY", "--value-file", testSecretFile(t, "child_value")},
+		{"add", "--workspace", "oclan-co", "local/asiri-other/SIBLING_KEY", "--value-file", testSecretFile(t, "sibling_value")},
 		{"add", "--workspace", "oclan-co", "prod/github/SYNC_KEY", "--value-file", testSecretFile(t, "sync_value")},
 	} {
 		out.Reset()
@@ -927,6 +929,17 @@ func TestPushTargetSelectionSupportsScopesSecretsAndVersions(t *testing.T) {
 	}
 	if len(scopeRefs) != 1 || scopeRefs[0].Scope != "oclan-co/local/asiri" || scopeRefs[0].Name != "API_KEY" {
 		t.Fatalf("unexpected scope refs: %#v", scopeRefs)
+	}
+	descendantRefs, err := selectPushRefs(st, refs, target, pushOptions{Scopes: []string{"local/asiri"}, IncludeDescendants: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(descendantRefs) != 2 || descendantRefs[0].Scope != "oclan-co/local/asiri" || descendantRefs[1].Scope != "oclan-co/local/asiri/worker" {
+		t.Fatalf("unexpected descendant envelope refs: %#v", descendantRefs)
+	}
+	aliasOptions, err := parsePushArgs([]string{"--workspace", "oclan-co", "--envelope", "local/asiri", "--include-descendants"})
+	if err != nil || len(aliasOptions.Scopes) != 1 || !aliasOptions.IncludeDescendants {
+		t.Fatalf("push envelope alias was not parsed: options=%#v err=%v", aliasOptions, err)
 	}
 	versionRefs, err := selectPushRefs(st, refs, target, pushOptions{Secrets: []string{"prod/github/SYNC_KEY"}, Version: 1})
 	if err != nil {

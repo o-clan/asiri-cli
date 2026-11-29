@@ -145,6 +145,9 @@ func (a App) runCommand(st *store.FileStore, cmd string, args []string) int {
 }
 
 func lifecycleOperationKey(command string, args []string) string {
+	if hasFlag(args, "--dry-run") {
+		return ""
+	}
 	switch command {
 	case "push", "pull", "sync", "rewrap":
 		digest := sha256.Sum256([]byte(strings.Join(args, "\x00")))

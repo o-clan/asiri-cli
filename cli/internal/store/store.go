@@ -2482,6 +2482,10 @@ func (s *FileStore) SecretTombstone(workspaceID, scope, name string) (asiri.Secr
 }
 
 func (s *FileStore) ReconcileRemoteTombstones(workspaceID, workspaceSlug string, tombstones []asiri.SecretTombstone) (int, error) {
+	return s.ReconcileRemoteTombstonesInScopes(workspaceID, workspaceSlug, tombstones, nil)
+}
+
+func (s *FileStore) ReconcileRemoteTombstonesInScopes(workspaceID, workspaceSlug string, tombstones []asiri.SecretTombstone, includesScope func(string) bool) (int, error) {
 	if err := s.RequireInitialized(); err != nil {
 		return 0, err
 	}
@@ -2518,6 +2522,9 @@ func (s *FileStore) ReconcileRemoteTombstones(workspaceID, workspaceSlug string,
 	}
 	changed := 0
 	for key, secret := range s.State.Secrets {
+		if includesScope != nil && !includesScope(secret.Scope) {
+			continue
+		}
 		tombstone, ok := next[SecretTombstoneKey(workspaceID, secret.Scope, secret.Name)]
 		if !ok {
 			continue

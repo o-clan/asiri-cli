@@ -26,6 +26,119 @@ func TestPullRequiresExactlyOneWorkspace(t *testing.T) {
 	}
 }
 
+func TestPullScopesSecretsAndTombstonesToSelectedEnvelope(t *testing.T) {
+	home := t.TempDir()
+	previousHome := os.Getenv("ASIRI_HOME")
+	t.Cleanup(func() { _ = os.Setenv("ASIRI_HOME", previousHome) })
+	if err := os.Setenv("ASIRI_HOME", home); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	syncRequests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		switch r.URL.Path {
+		case "/v1/auth/device-code/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"deviceCode": "dc_scoped_pull", "userCode": "PULL-SCOPE",
+				"verificationUriComplete": serverURL(r) + "/auth/device?code=PULL-SCOPE",
+				"expiresIn":               30, "interval": 0,
+			})
+		case "/v1/auth/device-code/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "approved", "orgId": "org_oclan", "workspaceSlug": "oclan-co",
+				"userId": "usr_owner", "deviceId": "dev_owner",
+				"accessToken": "at_scoped_pull", "refreshToken": "rt_scoped_pull",
+				"expiresIn": 3600, "refreshExpiresAt": now.Add(24 * time.Hour).Format(time.RFC3339),
+			})
+		case "/v1/orgs":
+			_ = json.NewEncoder(w).Encode(map[string]any{"organizations": []map[string]any{{
+				"id": "org_oclan", "slug": "oclan-co", "role": "owner", "canPull": true, "canWrite": true,
+				"currentDeviceTrusted": true, "currentDeviceId": "dev_owner",
+			}}})
+		case "/v1/sync":
+			syncRequests++
+			if got := r.URL.Query()["envelope"]; len(got) != 1 || got[0] != "oclan-co/prod/api" {
+				t.Fatalf("scoped pull sent the wrong envelope query: %s", r.URL.RawQuery)
+			}
+			includeDescendants := r.URL.Query().Get("includeDescendants") == "1"
+			tombstones := []map[string]any{{
+				"orgId": "org_oclan", "scope": "oclan-co/prod/api", "name": "DIRECT_KEY",
+				"deletedThroughVersion": 1, "deletedAt": now.Format(time.RFC3339),
+			}}
+			if includeDescendants {
+				tombstones = append(tombstones, map[string]any{
+					"orgId": "org_oclan", "scope": "oclan-co/prod/api/worker", "name": "CHILD_KEY",
+					"deletedThroughVersion": 1, "deletedAt": now.Format(time.RFC3339),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"orgId": "org_oclan", "deviceId": "dev_owner", "issuedAt": now.Format(time.RFC3339),
+				"encryptedSecrets": []map[string]any{}, "tombstones": tombstones,
+				"policies": []map[string]any{}, "scopes": []map[string]any{},
+				"selection": map[string]any{"envelopes": []string{"oclan-co/prod/api"}, "includeDescendants": includeDescendants},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	var out, errOut bytes.Buffer
+	app := New(&out, &errOut)
+	for _, step := range [][]string{
+		{"init", "--device", "scope-device", "--workspace", "oclan-co"},
+		{"add", "--workspace", "oclan-co", "prod/api/DIRECT_KEY", "--value-file", testSecretFile(t, "direct")},
+		{"add", "--workspace", "oclan-co", "prod/api/worker/CHILD_KEY", "--value-file", testSecretFile(t, "child")},
+		{"add", "--workspace", "oclan-co", "prod/api-private/SIBLING_KEY", "--value-file", testSecretFile(t, "sibling")},
+		{"login", "--origin", server.URL},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := app.Run(step); code != 0 {
+			t.Fatalf("%v failed with code %d: %s", step, code, errOut.String())
+		}
+	}
+	linkLocalWorkspaceForTest(t, "oclan-co", "org_oclan")
+
+	if code := app.Run([]string{"pull", "--workspace", "oclan-co", "--envelope", "prod/api"}); code != 0 {
+		t.Fatalf("direct scoped pull failed with code %d: %s", code, errOut.String())
+	}
+	loaded, err := store.LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.State.Secrets[store.SecretKey("oclan-co/prod/api", "DIRECT_KEY")].ActiveVersion != 0 {
+		t.Fatal("direct envelope tombstone was not reconciled")
+	}
+	if loaded.State.Secrets[store.SecretKey("oclan-co/prod/api/worker", "CHILD_KEY")].ActiveVersion != 1 {
+		t.Fatal("direct envelope pull changed a child envelope")
+	}
+	if loaded.State.Secrets[store.SecretKey("oclan-co/prod/api-private", "SIBLING_KEY")].ActiveVersion != 1 {
+		t.Fatal("direct envelope pull changed a sibling-prefix envelope")
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := app.Run([]string{"pull", "--workspace", "oclan-co", "--envelope", "prod/api", "--include-descendants"}); code != 0 {
+		t.Fatalf("recursive scoped pull failed with code %d: %s", code, errOut.String())
+	}
+	loaded, err = store.LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.State.Secrets[store.SecretKey("oclan-co/prod/api/worker", "CHILD_KEY")].ActiveVersion != 0 {
+		t.Fatal("recursive envelope pull did not reconcile the child tombstone")
+	}
+	if loaded.State.Secrets[store.SecretKey("oclan-co/prod/api-private", "SIBLING_KEY")].ActiveVersion != 1 {
+		t.Fatal("recursive envelope pull crossed a sibling-prefix boundary")
+	}
+	if syncRequests != 2 {
+		t.Fatalf("expected two scoped sync requests, got %d", syncRequests)
+	}
+}
+
 func TestValidateSyncBundleTarget(t *testing.T) {
 	workspace := remoteWorkspaceResponse{ID: "org_testamy", CurrentDeviceID: "dev_testamy"}
 	tests := []struct {

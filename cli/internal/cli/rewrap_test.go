@@ -138,6 +138,7 @@ func TestRewrapUsesAccessibleRemoteVersionWhenLocalVersionIsOlder(t *testing.T) 
 	var remoteSourceWrapped store.RemoteWrappedKey
 	var writtenKeys []store.RemoteWrappedKey
 	malformedRemote := false
+	scopedQueries := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "application/json")
 		switch r.URL.Path {
@@ -172,6 +173,12 @@ func TestRewrapUsesAccessibleRemoteVersionWhenLocalVersionIsOlder(t *testing.T) 
 				"currentDeviceTrusted": true, "currentDeviceId": "dev_remote",
 			}}})
 		case "/v1/secrets":
+			if r.URL.Query().Has("envelope") {
+				if r.URL.Query().Get("envelope") != "oclan-co/local/asiri" {
+					t.Fatalf("unexpected scoped metadata query: %s", r.URL.RawQuery)
+				}
+				scopedQueries++
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"secrets": []map[string]any{{
 				"id": "secv_remote_newer", "orgId": "org_remote", "scope": "oclan-co/local/asiri", "name": "API_KEY",
 				"version": 2, "status": "active", "wrappedRecipients": []map[string]any{{
@@ -179,6 +186,12 @@ func TestRewrapUsesAccessibleRemoteVersionWhenLocalVersionIsOlder(t *testing.T) 
 				}},
 			}}})
 		case "/v1/secrets/encrypted":
+			if r.URL.Query().Has("envelope") {
+				if r.URL.Query().Get("envelope") != "oclan-co/local/asiri" {
+					t.Fatalf("unexpected scoped encrypted query: %s", r.URL.RawQuery)
+				}
+				scopedQueries++
+			}
 			wrappedKeys := []store.RemoteWrappedKey{remoteSourceWrapped}
 			if malformedRemote {
 				wrappedKeys = []store.RemoteWrappedKey{{RecipientType: "device", RecipientID: "dev_remote", WrapAlgorithm: "p256-hkdf-aes256gcm", WrappedKey: "malformed"}}
@@ -188,6 +201,12 @@ func TestRewrapUsesAccessibleRemoteVersionWhenLocalVersionIsOlder(t *testing.T) 
 				"version": 2, "status": "active", "wrappedKeys": wrappedKeys,
 			}}})
 		case "/v1/devices/wrapping-targets":
+			if r.URL.Query().Has("envelope") {
+				if r.URL.Query().Get("envelope") != "oclan-co/local/asiri" {
+					t.Fatalf("unexpected scoped wrapping-target query: %s", r.URL.RawQuery)
+				}
+				scopedQueries++
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"targets": []map[string]any{{
 				"secretId": "secv_remote_newer", "devices": []map[string]any{{
 					"id": "dev_other", "name": "server", "status": "trusted", "kind": "server", "encryptionPublicKey": devicePublicKey,
@@ -249,6 +268,18 @@ func TestRewrapUsesAccessibleRemoteVersionWhenLocalVersionIsOlder(t *testing.T) 
 	st.State.Secrets[secretKey] = originalSecret
 	if err := st.Save(); err != nil {
 		t.Fatal(err)
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := app.Run([]string{"rewrap", "--workspace", "oclan-co", "--envelope", "local/asiri", "--dry-run"}); code != 0 {
+		t.Fatalf("scoped rewrap dry-run failed with code %d stderr=%s", code, errb.String())
+	}
+	if len(writtenKeys) != 0 || scopedQueries != 3 {
+		t.Fatalf("scoped rewrap dry-run mutated remote state or missed server filters: keys=%#v queries=%d", writtenKeys, scopedQueries)
+	}
+	if !strings.Contains(out.String(), "Would rewrap 1 trusted-device key(s) across 1 secret version(s)") {
+		t.Fatalf("scoped rewrap dry-run output mismatch: %s", out.String())
 	}
 
 	out.Reset()
