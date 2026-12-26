@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/o-clan/asiri/cli/internal/asiri"
 	"github.com/o-clan/asiri/cli/internal/store"
@@ -419,15 +421,73 @@ func (a App) auditDeniedSecretUse(st *store.FileStore, runtime runtimeAccessCont
 }
 
 func (a App) execChild(name string, args []string, env []string) int {
+	signals, stop := notifyTermination()
+	defer stop()
+	return a.execChildWithSignals(signals, name, args, env)
+}
+
+// notifyTermination catches the signals that would otherwise end Asiri before
+// its deferred cleanup runs. Signals ignored at startup, as under nohup, stay ignored.
+func notifyTermination() (<-chan os.Signal, func()) {
+	signals := make(chan os.Signal, 8)
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(sig) {
+			signal.Notify(signals, sig)
+		}
+	}
+	return signals, func() { signal.Stop(signals) }
+}
+
+func (a App) execChildWithSignals(signals <-chan os.Signal, name string, args []string, env []string) int {
 	command := exec.Command(name, args...)
 	command.Env = env
 	command.Stdout = a.Out
 	command.Stderr = a.Err
 	command.Stdin = os.Stdin
-	if err := command.Run(); err != nil {
+	select {
+	case sig := <-signals:
+		return signalExitCode(sig)
+	default:
+	}
+	if err := command.Start(); err != nil {
 		return a.fail(err)
 	}
-	return 0
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	interrupted := false
+	for {
+		select {
+		case sig := <-signals:
+			// The terminal already sent Ctrl-C to the child, and a duplicate makes
+			// tools such as Terraform abandon their graceful shutdown. A direct
+			// kill looks the same, so only the first interrupt is held back.
+			if sig == os.Interrupt && !interrupted && inTerminalForeground() {
+				interrupted = true
+				continue
+			}
+			_ = command.Process.Signal(sig)
+		case err := <-done:
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+					return signalExitCode(status.Signal())
+				}
+				return exitErr.ExitCode()
+			}
+			if err != nil {
+				return a.fail(err)
+			}
+			return 0
+		}
+	}
+}
+
+// signalExitCode follows the shell convention for a process ended by a signal.
+func signalExitCode(sig os.Signal) int {
+	if number, ok := sig.(syscall.Signal); ok {
+		return 128 + int(number)
+	}
+	return 1
 }
 
 type resolvedSecret struct {

@@ -34,6 +34,11 @@ func (a App) add(st *store.FileStore, args []string) int {
 		return a.fail(err)
 	}
 	if _, ok := st.LocalWorkspace(target.Slug); !ok {
+		if st.State.ControlPlane != nil {
+			if slug, err := a.workspaceSlugTarget(st, workspaceArg, "add"); err == nil {
+				return a.fail(fmt.Errorf("workspace %s has not been pulled to this machine; run `asiri pull --workspace %s` and retry", slug, slug))
+			}
+		}
 		return a.fail(fmt.Errorf("local workspace %s not found; create it with `asiri workspace create %s`", target.Slug, target.Slug))
 	}
 	fullPath, err := workspacePrefixedPath(target, remaining[0], "add")

@@ -158,6 +158,8 @@ func (a App) mount(st *store.FileStore, args []string) int {
 		seenTargets[targetPath] = true
 		reservedTargets = append(reservedTargets, reservedMountTarget{release: release, path: targetPath})
 	}
+	signals, stop := notifyTermination()
+	defer stop()
 	mountDir := mountDirFromArgs(remaining)
 	createdTempDir := false
 	if mountDir == "" && !hasExplicitDest {
@@ -227,7 +229,7 @@ func (a App) mount(st *store.FileStore, args []string) int {
 	if !hasExplicitDest || mountDir != "" {
 		env = append(env, "ASIRI_SECRETS_DIR="+mountDir)
 	}
-	return a.execChild(commandArgs[0], commandArgs[1:], env)
+	return a.execChildWithSignals(signals, commandArgs[0], commandArgs[1:], env)
 }
 
 func parseSecretCommandArgs(command string, args []string, allowDir bool) (string, string, []string, error) {
