@@ -76,6 +76,8 @@ async function take(item, data) {
   let value = file ?? data.getData("text/plain");
   // A selection often picks up a stray space or line break. Keys with several lines need theirs.
   if (!file && !value.trim().includes("\n")) value = value.trim();
+  // Services often show a key as sk-...abcd or ••••abcd, and dragging that would save the mask.
+  if (!file && !value.includes("\n") && /[•●∙·]{2}|\*{3}|…|\.{3}/.test(value)) return refuse("Part of this key is hidden. Use the service's Copy button, then paste it here.");
   const size = file ? file.size : new Blob([value]).size;
   if (!size) return refuse("Nothing came through. Try copying and pasting it.");
   if (size > maxBytes) return refuse("That's over 1 MB.");

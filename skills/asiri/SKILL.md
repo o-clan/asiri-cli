@@ -117,6 +117,12 @@ When a person has the value, such as a key a provider just showed them, ask for 
 asiri drop --workspace <workspace> --push <scope/SECRET_NAME> <scope/OTHER_NAME>
 ```
 
+Use it only when the person can get the whole value. Many services hide part of a key on screen, such as `sk-...abcd` or `••••abcd`, and dragging that text gives the hidden version instead of the key. The window refuses common masks but cannot recognise every one. Before opening the window, check or ask how the service shows the value:
+
+- Shown in full: drag or paste it.
+- Partly hidden, with a Copy button or a download: tell the person to copy and paste it, or drop the file, and not to drag the text on screen.
+- Partly hidden with no way to get the rest: do not open the window. The person needs to find where they saved it or create a new key. Creating or rotating a key can break whatever uses the old one, so leave that choice to them.
+
 It opens a small window on this machine with one box per secret. The person drags, pastes, or drops a file into each box. Tell them the window is open, and run it where it can wait for them, because it exits only when every box is filled or the window is closed. It prints which secrets were saved and never their values. A non-zero exit names what is still missing. An existing secret is replaced only if the person chooses to. Leave out `--push` to save on this machine only. It needs a screen; over SSH or on a server, have the person run `asiri add --workspace <workspace> <scope/SECRET_NAME>` in their own terminal, which asks for the value without showing it.
 
 When you already have the value in an environment variable or file, use stdin or a value file. Do not put values in command arguments.
