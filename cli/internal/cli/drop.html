@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Asiri Drop</title>
+<style nonce="{{.Nonce}}">
+:root { color-scheme: dark; --bg: #0a0b0c; --lift: #131517; --line: #33373b; --ink: #f2f3f3; --soft: #a2a6ab; --go: #ffd24a; --bad: #ff8f80; }
+* { box-sizing: border-box; }
+body { max-width: 480px; margin: 0 auto; padding: 22px 18px; background: var(--bg); color: var(--ink); font: 15px/1.4 system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+h1 { margin: 0 0 16px; font-size: 19px; font-weight: 500; letter-spacing: -.02em; overflow-wrap: anywhere; }
+ul { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+li { display: flex; align-items: center; gap: 12px; min-height: 82px; padding: 12px 16px; border: 1.5px dashed var(--line); border-radius: 10px; background: var(--lift); transition: border-color .15s, background .15s; }
+li > div:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+b { display: block; font: 500 14px/1.4 ui-monospace, Menlo, Consolas, monospace; }
+small { color: var(--soft); font-size: 13px; }
+.side { display: flex; gap: 8px; color: var(--soft); font-size: 14px; white-space: nowrap; }
+li:focus { outline: 0; border-color: var(--go); }
+li.over { border-style: solid; border-color: var(--go); background: #26210f; }
+li.saved, li.kept { border-style: solid; }
+li.saved .side { color: var(--ink); }
+.bad { display: block; margin-top: 4px; color: var(--bad); font-size: 13px; }
+button { min-height: 34px; padding: 0 12px; border: 1px solid #44484d; border-radius: 6px; background: none; color: var(--ink); font: inherit; cursor: pointer; }
+button:hover { background: var(--ink); color: var(--bg); }
+button:focus-visible { outline: 2px solid var(--go); outline-offset: 2px; }
+</style>
+<h1 aria-live="polite">{{if .Push}}Save and sync to{{else}}Save to{{end}} {{.Workspace}}</h1>
+<ul></ul>
+<script nonce="{{.Nonce}}">
+const items = {{.Items}}, push = {{.Push}}, maxBytes = {{.MaxBytes}};
+const list = document.querySelector("ul"), title = document.querySelector("h1");
+const pasteKey = /Mac/.test(navigator.platform) ? "⌘V" : "Ctrl+V";
+const open = item => item.state === "waiting";
+const finished = () => items.every(item => item.state === "saved" || item.state === "kept");
+
+const el = (tag, text, className) => Object.assign(document.createElement(tag), { textContent: text ?? "", className: className ?? "" });
+const button = (text, run) => { const b = el("button", text); b.onclick = run; return b; };
+
+function draw(item) {
+  const row = list.children[item.id];
+  const label = el("div");
+  label.append(el("b", item.name), el("small", [item.folder, item.state === "exists" && "already saved"].filter(Boolean).join(" · ")));
+  if (item.error) { const e = el("span", item.error, "bad"); e.role = "alert"; label.append(e); }
+  const side = el("div", "", "side");
+  if (item.busy) side.textContent = push ? "Saving and syncing…" : "Saving…";
+  else if (item.state === "waiting") side.textContent = document.activeElement === row ? `Drop or ${pasteKey}` : "Drop or paste";
+  else if (item.state === "exists") side.append(button("Keep", () => send(item, "keep")), button("Replace", () => { item.state = "waiting"; draw(item); row.focus(); }));
+  else if (item.state === "unsynced") side.append(button("Sync again", () => send(item, "sync")));
+  else side.textContent = item.state === "kept" ? "Kept" : push ? "✓ Saved and synced" : "✓ Saved";
+  row.className = item.state;
+  row.tabIndex = open(item) && !item.busy ? 0 : -1;
+  row.setAttribute("aria-label", `${item.name}, ${item.folder}`);
+  row.replaceChildren(label, side);
+}
+
+async function send(item, action, body) {
+  Object.assign(item, { busy: true, error: "" });
+  draw(item);
+  try {
+    const reply = await fetch(`/${action}/${item.id}`, { method: "POST", body });
+    if (!reply.ok) throw new Error(await reply.text());
+    Object.assign(item, { error: "" }, await reply.json());
+  } catch (error) {
+    item.error = error instanceof TypeError ? "Asiri stopped. Run asiri drop again." : error.message;
+  }
+  item.busy = false;
+  draw(item);
+  if (finished()) { title.textContent = "All done"; return; }
+  if (!item.error) list.children[items.find(open)?.id]?.focus();
+}
+
+async function take(item, data) {
+  if (!open(item) || item.busy) return;
+  const refuse = text => { item.error = text; draw(item); };
+  if (data.files.length > 1) return refuse("Drop one file at a time.");
+  const file = data.files[0];
+  let value = file ?? data.getData("text/plain");
+  // A selection often picks up a stray space or line break. Keys with several lines need theirs.
+  if (!file && !value.trim().includes("\n")) value = value.trim();
+  const size = file ? file.size : new Blob([value]).size;
+  if (!size) return refuse("Nothing came through. Try copying and pasting it.");
+  if (size > maxBytes) return refuse("That's over 1 MB.");
+  if (file) {
+    try { value = await file.arrayBuffer(); } catch { return refuse("That file couldn't be read."); }
+  }
+  send(item, "save", value);
+}
+
+for (const item of items) {
+  const row = document.createElement("li");
+  list.append(row);
+  row.ondragover = event => { event.preventDefault(); if (open(item)) { event.dataTransfer.dropEffect = "copy"; row.classList.add("over"); } };
+  row.ondragleave = event => { if (!row.contains(event.relatedTarget)) row.classList.remove("over"); };
+  row.ondrop = event => { event.preventDefault(); row.classList.remove("over"); take(item, event.dataTransfer); };
+  row.onpaste = event => { event.preventDefault(); take(item, event.clipboardData); };
+  row.onfocus = row.onblur = event => { if (event.target === row) draw(item); };
+  draw(item);
+}
+// A drop that misses a box would otherwise make the browser open the file or link.
+document.ondragover = document.ondrop = event => event.preventDefault();
+list.children[items.find(open)?.id]?.focus();
+new EventSource("/live").addEventListener("end", () => close());
+resizeBy(0, Math.min(document.documentElement.scrollHeight, 700) - innerHeight);
+moveTo(screen.availLeft + screen.availWidth - outerWidth - 24, screen.availTop + 24);
+</script>
+</html>

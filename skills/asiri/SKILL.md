@@ -111,7 +111,15 @@ Envelope audit mode applies to every secret materialization path: raw read, env 
 
 ## Add Or Track A Secret
 
-Use stdin or a value file. Do not put values in command arguments.
+When a person has the value, such as a key a provider just showed them, ask for it with a drop window. Never ask them to paste it into chat:
+
+```sh
+asiri drop --workspace <workspace> --push <scope/SECRET_NAME> <scope/OTHER_NAME>
+```
+
+It opens a small window on this machine with one box per secret. The person drags, pastes, or drops a file into each box. Tell them the window is open, and run it where it can wait for them, because it exits only when every box is filled or the window is closed. It prints which secrets were saved and never their values. A non-zero exit names what is still missing. An existing secret is replaced only if the person chooses to. Leave out `--push` to save on this machine only. It needs a screen; over SSH or on a server, have the person run `asiri add --workspace <workspace> <scope/SECRET_NAME>` in their own terminal, which asks for the value without showing it.
+
+When you already have the value in an environment variable or file, use stdin or a value file. Do not put values in command arguments.
 
 From an environment variable:
 

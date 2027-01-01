@@ -55,6 +55,12 @@ Add a secret without putting the value in shell history:
 printf '%s\n' "$API_KEY" | asiri add --workspace personal dev/API_KEY --stdin
 ```
 
+Or drag and paste values into a small window, which lets an agent ask for a secret without seeing it:
+
+```bash
+asiri drop --workspace personal dev/API_KEY dev/API_SECRET
+```
+
 Run a command with the secret injected. The authenticated user or service account controls access; the optional label only annotates audit events:
 
 ```bash

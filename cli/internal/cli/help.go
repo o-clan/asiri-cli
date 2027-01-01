@@ -31,6 +31,7 @@ Commands:
   local       Manage local machine state.
   whoami      Show the signed-in control-plane user.
   add         Add a local secret from stdin or a value file.
+  drop        Open a small window where a person drops or pastes secret values.
   get         Read a local secret as the authenticated runtime identity.
   list        Show local and visible remote secret metadata.
   rotate      Add a new local version for an existing secret.
@@ -187,6 +188,8 @@ func (a App) helpFor(path []string) int {
 		fmt.Fprint(a.Out, "Usage: asiri local wipe [--yes]\n\nDeletes local state and Asiri key material for this machine. This never calls remote APIs. Without --yes, type `wipe local` to confirm.\n")
 	case "add":
 		fmt.Fprint(a.Out, "Usage: asiri add --workspace <slug> <scope/name> --stdin|--value-file <path>\n\nAdds a local encrypted secret. Use short paths without the workspace prefix. File and stdin input are stored byte-for-byte, including final newlines and empty input.\n")
+	case "drop":
+		fmt.Fprint(a.Out, "Usage: asiri drop --workspace <slug> [--push] <scope/name>...\n\nOpens a small window with one box per secret. A person drags, pastes, or drops a file into each box, and the command exits when every box is filled. Values are saved locally and never printed. With --push, each secret is also synced. Existing secrets are only replaced if the person chooses to.\n")
 	case "get":
 		fmt.Fprint(a.Out, "Usage: asiri get --workspace <slug> <scope/name> [--label <audit-label>]\n\nReads a local secret as the authenticated user or service account. Labels only annotate audit events. --agent remains a compatibility alias for --label. Use short paths without the workspace prefix.\n")
 	case "list":

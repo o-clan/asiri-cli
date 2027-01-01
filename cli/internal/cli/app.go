@@ -117,6 +117,8 @@ func (a App) runCommand(st *store.FileStore, cmd string, args []string) int {
 		return a.local(st, args)
 	case "add":
 		return a.add(st, args)
+	case "drop":
+		return a.drop(st, args)
 	case "get":
 		return a.get(st, args)
 	case "list":
